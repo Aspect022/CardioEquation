@@ -1,329 +1,232 @@
 #!/bin/bash
 # ============================================================
-# CardioEquation V2: Full Training Pipeline — Run 6
+# CardioEquation V2: Full Training Pipeline — Final Run
 # ============================================================
 # Run this script on the GPU server after cloning the repo.
 #
-# Run 6 Changes:
-# - OT-CFM (Conditional Flow Matching) replaces DDPM
-# - Identity cross-attention (IP-Adapter paradigm)
-# - HR loss with timestep gating + 10× weight increase
-# - Soft-DTW loss for QRS temporal fidelity
-# - 750 epochs, LR=5e-5, CFG=2.0
+# Final-run changes (details: docs/final_run_changes.md):
+# - Data v2: 500 Hz PTB-XL, lead II everywhere, real 5 s context -> 5 s
+#   future pairs (no more context == future), patient-disjoint split
+# - HR labels describe the FUTURE segment (validated vs MIT-BIH annotations)
+# - Identity cross-attention can actually learn (was dead at init)
+# - Target-lag HR loss, logit-normal timesteps, per-sample loss weighting
+# - SupCon identity encoder trained with patient ids
+# - Auto-resume from <output_dir>/dit_ecg_last.pt after a crash
+#
+# ALWAYS run `./run_training.sh pilot` first and check the pilot criteria
+# printed at the end before launching the long run.
 #
 # Usage:
 #   chmod +x run_training.sh
-#   ./run_training.sh           # Full pipeline (venv + train)
-#   ./run_training.sh smoke     # Quick smoke test (2 epochs)
+#   ./run_training.sh              # Full pipeline (data + contrastive + DiT + eval)
+#   ./run_training.sh pilot        # Full pipeline but DiT for 25 epochs only
+#   ./run_training.sh smoke        # Quick smoke test (synthetic, 2 epochs)
 #   ./run_training.sh contrastive  # Only contrastive pre-training
-#   ./run_training.sh dit       # Only DiT training
-#   ./run_training.sh validate  # Only clinical validation
+#   ./run_training.sh dit          # Only DiT training (resumes automatically)
+#   ./run_training.sh validate     # Only evaluation
 # ============================================================
 
-set -e  # Exit on error
+set -e
 
 SMOKE_MODE=false
+PILOT_MODE=false
+RUN_DATA=true
 RUN_CONTRASTIVE=true
 RUN_DIT=true
 RUN_VALIDATION=true
 
-if [ "$1" == "smoke" ]; then
-    echo "🔥 SMOKE TEST MODE"
-    SMOKE_MODE=true
-elif [ "$1" == "contrastive" ]; then
-    RUN_DIT=false
-    RUN_VALIDATION=false
-    echo "🔬 Running only contrastive pre-training"
-elif [ "$1" == "dit" ]; then
-    RUN_CONTRASTIVE=false
-    RUN_VALIDATION=false
-    echo "🚀 Running only DiT training"
-elif [ "$1" == "validate" ]; then
-    RUN_CONTRASTIVE=false
-    RUN_DIT=false
-    echo "🏥 Running only clinical validation"
+case "$1" in
+    smoke)       echo "🔥 SMOKE TEST MODE"; SMOKE_MODE=true ;;
+    pilot)       echo "🧪 PILOT MODE (DiT 25 epochs on real data)"; PILOT_MODE=true ;;
+    contrastive) RUN_DIT=false; RUN_VALIDATION=false; echo "🔬 Contrastive pre-training only" ;;
+    dit)         RUN_DATA=false; RUN_CONTRASTIVE=false; RUN_VALIDATION=false; echo "🚀 DiT training only" ;;
+    validate)    RUN_DATA=false; RUN_CONTRASTIVE=false; RUN_DIT=false; echo "🏥 Evaluation only" ;;
+esac
+
+if [ "$PILOT_MODE" = true ]; then
+    DIT_EPOCHS=25; DIT_OUT=checkpoints/pilot; RUN_NAME="Final-pilot"
+else
+    DIT_EPOCHS=750; DIT_OUT=checkpoints; RUN_NAME="Final-CFM-CrossAttn"
 fi
 
 echo "============================================================"
-echo "  CardioEquation V2: Training Pipeline — Run 6"
-echo "  OT-CFM + Cross-Attention Identity + Soft-DTW"
+echo "  CardioEquation V2: Training Pipeline — Final Run"
+echo "  Rectified flow + cross-attention identity + HR conditioning"
 echo "============================================================"
 
-# ── 0. Virtual Environment Setup ─────────────────────────
+# ── 0. Virtual Environment ───────────────────────────────
 VENV_DIR="venv_v2"
-
 if [ ! -d "$VENV_DIR" ]; then
-    echo ""
-    echo "📦 Step 0: Creating virtual environment..."
+    echo "📦 Creating virtual environment..."
     python3 -m venv "$VENV_DIR"
-    echo "   Created: $VENV_DIR/"
 fi
-
-# Activate venv
 source "$VENV_DIR/bin/activate"
-echo "   Activated: $(which python)"
-echo "   Python: $(python --version)"
-
-# Install/upgrade pip
+echo "   Python: $(python --version) ($(which python))"
 pip install --upgrade pip -q
-
-# Install PyTorch (CUDA 12.1 — adjust for your GPU server)
-echo ""
 echo "📦 Installing PyTorch (CUDA 12.1)..."
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121 -q 2>/dev/null || \
-pip install torch torchvision -q  # Fallback to default CUDA
-
-# Install project dependencies
+pip install torch torchvision -q
 echo "📦 Installing project dependencies..."
 pip install -r requirements_pytorch.txt -q
 
-# ── Weights & Biases Setup ────────────────────────────────
-export WANDB_API_KEY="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"
-echo "📊 W&B: Logging in..."
-python -c "import wandb; wandb.login(key='$WANDB_API_KEY', relogin=True)" 2>/dev/null && echo "   ✅ W&B authenticated" || echo "   ⚠️  W&B login failed (will try during training)"
+# ── Weights & Biases (never hard-code the key) ───────────
+if [ -n "$WANDB_API_KEY" ]; then
+    python -c "import wandb, os; wandb.login(key=os.environ['WANDB_API_KEY'])" 2>/dev/null \
+        && echo "   ✅ W&B authenticated" || echo "   ⚠️  W&B login failed"
+else
+    echo "   ℹ️  WANDB_API_KEY not set — using existing ~/.netrc login if any"
+fi
 
-# ── 1. GPU Check ──────────────────────────────────────────
-echo ""
-echo "🖥️  GPU Verification:"
+# ── 1. GPU Check ─────────────────────────────────────────
 python -c "
 import torch
 if torch.cuda.is_available():
-    name = torch.cuda.get_device_name(0)
-    mem = torch.cuda.get_device_properties(0).total_memory / 1e9
-    bf16 = torch.cuda.is_bf16_supported()
-    print(f'   ✅ GPU: {name} ({mem:.1f} GB)')
-    print(f'   ✅ BF16 Support: {bf16}')
-    print(f'   ✅ CUDA Version: {torch.version.cuda}')
+    p = torch.cuda.get_device_properties(0)
+    print(f'   ✅ GPU: {p.name} ({p.total_memory/1e9:.1f} GB), BF16: {torch.cuda.is_bf16_supported()}, CUDA {torch.version.cuda}')
 else:
     print('   ⚠️  No GPU detected! Training will be very slow.')
-    print('   Check: nvidia-smi and CUDA installation')
 "
 
-# ── 2. Download & Process ALL Datasets ────────────────────
-echo ""
-echo "============================================================"
-echo "📥 Step 1: Downloading & Processing ALL Datasets"
-echo "============================================================"
+mkdir -p checkpoints data outputs/clinical_validation_final "$DIT_OUT"
 
-if [ "$SMOKE_MODE" = true ]; then
-    echo "   Smoke mode: using synthetic data, skipping downloads"
-else
-    # Download and process ALL datasets (MIT-BIH + PTB-XL + Chapman-Shaoxing)
-    # Skip download if processed .npz already exists (saves 30+ min)
-
-    if [ -f "data/mitbih_forecasting.npz" ]; then
-        echo "   ✅ MIT-BIH already processed, skipping download"
-    else
-        echo "📦 Downloading MIT-BIH..."
-        python download_all_datasets.py --mitbih
-    fi
-
-    if [ -f "data/ptbxl_processed.npz" ]; then
-        echo "   ✅ PTB-XL already processed, skipping download"
-    else
-        echo "📦 Downloading PTB-XL..."
-        python download_all_datasets.py --ptbxl
-    fi
-
-    # Chapman-Shaoxing is optional and currently causing slow down/redundant downloads.
-    # Skipping for Run 6 to start training immediately.
-    # if [ -f "data/chapman_processed.npz" ]; then
-    #     echo "   ✅ Chapman-Shaoxing already processed, skipping download"
-    # else
-    #     echo "📦 Downloading Chapman-Shaoxing..."
-    #     python download_all_datasets.py --chapman
-    # fi
-
-    # Process any unprocessed datasets (each function skips internally if .npz exists)
+# ── 2. Data: download, process (v2), HR labels ───────────
+if [ "$SMOKE_MODE" = false ] && [ "$RUN_DATA" = true ]; then
     echo ""
-    echo "⚙️  Processing datasets (skips already-processed)..."
+    echo "============================================================"
+    echo "📥 Step 1: Datasets"
+    echo "============================================================"
+    # Each download skips work already done (per-record / per-folder checks).
+    # Do NOT gate on the processed .npz existing: old (v1) files exist on the
+    # cluster, but v2 needs PTB-XL records500, which v1 never downloaded.
+    python download_all_datasets.py --mitbih
+    python download_all_datasets.py --ptbxl      # records500, ~2.6 GB
+    python download_all_datasets.py --chapman
+
+    echo "⚙️  Processing (re-processes any file that is not format v2)..."
     python download_all_datasets.py --process
+
+    echo "❤️  HR labels for the FUTURE segment..."
+    python src/data/precompute_hr.py
+
+    echo "🔍 Verifying datasets..."
+    python verify_datasets.py || echo "⚠️  Verification reported problems — read the output above."
 fi
 
-# ── 3. Verify Datasets ───────────────────────────────────
+# ── 3. Model sanity check ────────────────────────────────
 echo ""
-echo "============================================================"
-echo "🔍 Step 2: Verifying Datasets"
-echo "============================================================"
-python verify_datasets.py || {
-    if [ "$SMOKE_MODE" = false ]; then
-        echo "⚠️  Dataset verification has warnings/errors. Check above."
-        echo "   Continuing anyway (non-critical items may be missing)..."
-    fi
-}
-
-# ── 4. Model Shape Check ─────────────────────────────────
-echo ""
-echo "🧪 Step 3: Verifying model shapes (Run 6 cross-attention)..."
+echo "🧪 Model sanity check..."
 python -c "
-import torch, sys
+import sys, torch
 sys.path.insert(0, '.')
 from src.models.dit_ecg import dit_ecg_b
 from src.models.feature_extractor_pt import FeatureExtractorPT
-from src.training.flow_matching import FlowMatchingScheduler
-
 model = dit_ecg_b()
-fe = FeatureExtractorPT()
-x = torch.randn(2, 1, 2500)
-t = torch.rand(2)
-c = torch.randn(2, 512)
-hr = torch.tensor([72.0, 85.0])
-
-out = model(x, t, c, hr_bpm=hr)
-z = fe(x)
-
-dit_p = sum(p.numel() for p in model.parameters()) / 1e6
-fe_p = sum(p.numel() for p in fe.parameters()) / 1e6
-
-assert out.shape == (2, 1, 2500), f'DiT shape error: {out.shape}'
-assert z.shape == (2, 512), f'FE shape error: {z.shape}'
-print(f'   ✅ DiT-ECG-B (Run 6): {dit_p:.1f}M params, output {out.shape}')
-print(f'   ✅ FeatureExtractor: {fe_p:.1f}M params, output {z.shape}')
-
-# Test flow matching scheduler
-fm = FlowMatchingScheduler()
-x0 = torch.randn(2, 1, 2500)
-x1 = torch.randn(2, 1, 2500)
-t_fm = torch.tensor([0.0, 0.5])
-x_t, v = fm.interpolate(x0, x1, t_fm)
-print(f'   ✅ FlowMatching: x_t={x_t.shape}, v={v.shape}')
-print(f'   ✅ All shapes verified (Run 6)!')
+out = model(torch.randn(2, 1, 2500), torch.rand(2), torch.randn(2, 512), hr_bpm=torch.tensor([72.0, -1.0]))
+assert out.shape == (2, 1, 2500), out.shape
+out.pow(2).mean().backward()
+g = sum(b.id_cross_attn.gate.grad.abs().sum().item() for b in model.blocks)
+assert g > 0, 'identity cross-attention gate receives no gradient'
+assert FeatureExtractorPT()(torch.randn(2, 1, 2500)).shape == (2, 512)
+print(f'   ✅ DiT-ECG-B {sum(p.numel() for p in model.parameters())/1e6:.1f}M params; identity pathway receives gradient')
 "
 
-# Create directories
-mkdir -p checkpoints
-mkdir -p data
-mkdir -p outputs/clinical_validation_run6
-
-# ── 3. Contrastive Pre-Training (Stage 0) ────────────────
-if [ "$RUN_CONTRASTIVE" = true ]; then
+# ── 4. Contrastive pre-training (Stage 0) ────────────────
+if [ "$RUN_CONTRASTIVE" = true ] && [ "$SMOKE_MODE" = false ]; then
     echo ""
     echo "============================================================"
-    echo "🔬 Step 2: Contrastive Pre-Training (Stage 0)"
+    echo "🔬 Step 2: Supervised contrastive pre-training"
     echo "============================================================"
-
-    if [ "$SMOKE_MODE" = true ]; then
-        python src/training/train_contrastive.py \
-            --epochs 5 \
-            --batch_size 32 \
-            --lr 3e-4 \
-            --output_dir checkpoints
-    else
-        python src/training/train_contrastive.py \
-            --epochs 200 \
-            --batch_size 64 \
-            --lr 3e-4 \
-            --output_dir checkpoints
-    fi
+    python src/training/train_contrastive.py \
+        --epochs 200 \
+        --batch_size 256 \
+        --lr 1e-3 \
+        --val_split 0.1 \
+        --output_dir checkpoints
 fi
 
-# ── 4. DiT-ECG Training (Main — Run 6) ──────────────────
+# ── 5. DiT training ──────────────────────────────────────
 if [ "$RUN_DIT" = true ]; then
     echo ""
     echo "============================================================"
-    echo "🚀 Step 3: DiT-ECG Training (Run 6: OT-CFM + CrossAttn)"
+    echo "🚀 Step 3: DiT-ECG training ($DIT_EPOCHS epochs → $DIT_OUT)"
     echo "============================================================"
-
     if [ "$SMOKE_MODE" = true ]; then
         python src/training/train_dit.py \
-            --epochs 2 \
-            --batch_size 4 \
-            --accum_steps 1 \
-            --model_size B \
-            --dataset synthetic \
-            --output_dir checkpoints \
-            --save_every 1 \
-            --warmup_steps 10 \
-            --guidance_scale 2.0 \
-            --no_wandb
+            --epochs 2 --batch_size 4 --accum_steps 1 --model_size B \
+            --dataset synthetic --output_dir checkpoints/smoke --save_every 1 \
+            --warmup_steps 10 --max_steps_per_epoch 10 --resume none --no_wandb
     else
+        # --resume auto continues from $DIT_OUT/dit_ecg_last.pt after a crash
         python src/training/train_dit.py \
-            --epochs 750 \
+            --epochs $DIT_EPOCHS \
             --batch_size 32 \
             --accum_steps 8 \
             --model_size B \
-            --dataset mitbih \
-            --output_dir checkpoints \
+            --dataset all \
+            --output_dir "$DIT_OUT" \
+            --fe_path checkpoints/feature_extractor_contrastive.pt \
             --save_every 10 \
             --lr 5e-5 \
             --warmup_steps 3000 \
             --patience 60 \
             --val_split 0.1 \
+            --t_sampling logit_normal \
+            --hr_loss_weight 0.5 \
+            --soft_dtw_weight 0.0 \
             --guidance_scale 2.0 \
-            --wandb_run "Run6-OT-CFM-CrossAttn"
+            --resume auto \
+            --wandb_run "$RUN_NAME"
     fi
 fi
 
-# ── 5. Clinical Validation ────────────────────────────────
-if [ "$RUN_VALIDATION" = true ]; then
+# ── 6. Evaluation (held-out patients) ────────────────────
+if [ "$RUN_VALIDATION" = true ] && [ "$SMOKE_MODE" = false ]; then
     echo ""
     echo "============================================================"
-    echo "🏥 Step 4: Clinical Validation (Run 6)"
+    echo "🏥 Step 4: Evaluation on held-out patients"
     echo "============================================================"
-
-    set +e  # Don't exit on error for validation
+    set +e
     python src/evaluation/evaluate_dit.py \
-        --checkpoint checkpoints/dit_ecg_best.pt \
+        --checkpoint "$DIT_OUT/dit_ecg_best.pt" \
         --fe_path checkpoints/feature_extractor_contrastive.pt \
-        --output_dir outputs/clinical_validation_run6 \
-        --n_samples 200 \
+        --output_dir outputs/clinical_validation_final \
+        --n_samples 1000 \
         --guidance 2.0
     VALIDATION_EXIT=$?
     set -e
+    [ $VALIDATION_EXIT -ne 0 ] && echo "   ⚠️  Evaluation failed — re-run with: ./run_training.sh validate"
 
-    if [ $VALIDATION_EXIT -ne 0 ]; then
-        echo "   ⚠️  Clinical validation had errors but training is complete."
-        echo "   Re-run later with: ./run_training.sh validate"
+    if [ "$PILOT_MODE" = true ]; then
+        echo ""
+        echo "🧪 PILOT CHECKS — all should hold before the long run:"
+        echo "   1. 'id-gate |mean|' in the epoch lines grows clearly above 0"
+        echo "   2. Val(EMA) flow loss decreases steadily; no NaNs"
+        echo "   3. HR_corr_target_vs_generated > 0 and rising; HR_MAE_per_sample falling"
+        echo "   4. ReID_top1 above ReID_chance"
+        echo "   5. Epoch time × 750 fits your GPU budget (otherwise lower --epochs)"
     fi
 fi
 
-# ── 6. Auto Git Push Results ──────────────────────────────
+# ── 7. Commit results ────────────────────────────────────
+if [ "$SMOKE_MODE" = false ]; then
+    TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
+    {
+        echo "CardioEquation Final Run ($([ "$PILOT_MODE" = true ] && echo pilot || echo full))"
+        echo "Timestamp: $TIMESTAMP"
+        echo "GPU: $(python -c 'import torch; print(torch.cuda.get_device_name(0))' 2>/dev/null || echo N/A)"
+        echo ""; ls -lh "$DIT_OUT" 2>/dev/null
+    } > checkpoints/training_log.txt
+
+    set +e
+    git add checkpoints/training_log.txt "$DIT_OUT/train_config.json" \
+        outputs/clinical_validation_final/clinical_results.json 2>/dev/null
+    git commit -m "Final run results ($TIMESTAMP)" && git push origin main \
+        || echo "   ℹ️  Nothing committed/pushed — push manually if needed."
+    set -e
+fi
+
 echo ""
 echo "============================================================"
-echo "📤 Step 5: Pushing Results to GitHub"
-echo "============================================================"
-
-# Save a training summary log
-TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
-echo "CardioEquation Run 6 Training" > checkpoints/training_log.txt
-echo "==============================" >> checkpoints/training_log.txt
-echo "Timestamp: $TIMESTAMP" >> checkpoints/training_log.txt
-echo "Run: Run 6 (OT-CFM + CrossAttn Identity + Soft-DTW)" >> checkpoints/training_log.txt
-echo "GPU: $(python -c 'import torch; print(torch.cuda.get_device_name(0))' 2>/dev/null || echo 'N/A')" >> checkpoints/training_log.txt
-echo "Smoke Mode: $SMOKE_MODE" >> checkpoints/training_log.txt
-echo "" >> checkpoints/training_log.txt
-echo "Files in checkpoints/:" >> checkpoints/training_log.txt
-ls -lh checkpoints/ >> checkpoints/training_log.txt 2>/dev/null
-echo "" >> checkpoints/training_log.txt
-echo "Files in outputs/:" >> checkpoints/training_log.txt
-ls -lhR outputs/ >> checkpoints/training_log.txt 2>/dev/null
-
-# Git add, commit, and push
-set +e  # Don't fail if git push has issues
-git add checkpoints/train_config.json checkpoints/training_log.txt 2>/dev/null
-git add outputs/clinical_validation_run6/ 2>/dev/null
-git add -u  # Stage any modified tracked files
-
-COMMIT_MSG="🏁 Run 6 complete ($TIMESTAMP) — OT-CFM + CrossAttn — $(python -c 'import torch; print(torch.cuda.get_device_name(0))' 2>/dev/null || echo 'GPU')"
-git commit -m "$COMMIT_MSG" && {
-    echo "   📤 Pushing to GitHub..."
-    git push origin main
-    if [ $? -eq 0 ]; then
-        echo "   ✅ Results pushed to GitHub!"
-    else
-        echo "   ⚠️  Git push failed. You can push manually with: git push origin main"
-    fi
-} || echo "   ℹ️  Nothing new to commit."
-set -e
-
-# ── Done ──────────────────────────────────────────────────
-echo ""
-echo "============================================================"
-echo "  ✅ Run 6 Pipeline Complete!"
-echo "  Timestamp: $TIMESTAMP"
-echo "  Checkpoints:  checkpoints/"
-echo "  Validation:   outputs/clinical_validation_run6/"
-echo "  Training Log: checkpoints/training_log.txt"
-echo "  GitHub:       Check your repo for pushed results!"
-echo "  Deactivate:   deactivate"
+echo "  ✅ Pipeline complete"
+echo "  Checkpoints: $DIT_OUT/   Evaluation: outputs/clinical_validation_final/"
 echo "============================================================"

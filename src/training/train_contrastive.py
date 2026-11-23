@@ -1,260 +1,175 @@
 """
-Contrastive Pre-Training for ECG Identity Encoder
-====================================================
-Pre-trains the FeatureExtractor using SimCLR-style InfoNCE loss
-to learn a patient-specific identity embedding space.
+Contrastive Pre-Training for the ECG Identity Encoder (Stage 0)
+=================================================================
+Learns a PATIENT-level identity embedding for DiT conditioning.
 
-This is Stage 0 — run BEFORE diffusion training.
+Changes vs Run 6:
+  * Supervised contrastive loss (SupCon) with real patient ids. The previous
+    SimCLR setup only treated two augmentations of the *same 5 s segment* as
+    positives (patient ids were loaded but never used), so the encoder learned
+    "this segment", not "this patient".
+  * The two views are the CONTEXT and the FUTURE segment of the same
+    recording (different 5 s windows -> genuine cross-time positives), each
+    independently augmented. Other segments of the same patient in the batch
+    are positives too.
+  * Trains only on the DiT TRAINING patients (same patient-disjoint split as
+    train_dit.py / evaluate_dit.py), so Re-ID on validation patients is honest.
+  * Batched GPU augmentation (was a per-sample Python loop).
+  * Held-out Re-ID accuracy reported every 10 epochs; best encoder saved.
 
 Usage:
-    python src/training/train_contrastive.py --data_path data/mitbih_forecasting.npz --epochs 100
+    python src/training/train_contrastive.py --epochs 200 --batch_size 256
 """
 
-import torch
-import torch.nn.functional as F
+import argparse
+import math
 import os
 import sys
-import argparse
 import time
+
 import numpy as np
+import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 from src.models.feature_extractor_pt import ContrastiveFeatureExtractor
-from src.training.losses_v2 import info_nce_loss
+from src.training.losses_v2 import supcon_loss
+from src.data.ecg_sources import load_all, patient_split
 
 
-class ECGAugmenter:
-    """
-    Identity-preserving augmentations for contrastive ECG learning.
-
-    These augmentations change recording artifacts WITHOUT changing
-    patient-specific cardiac physiology.
-    """
-
-    def __init__(self):
-        pass
+class BatchECGAugmenter:
+    """Identity-preserving, batched augmentations. x: (B, 1, T) on any device."""
 
     def __call__(self, x):
-        """Apply random augmentations. x: (1, T) tensor."""
-        x = x.clone()
-        device = x.device
+        B, _, T = x.shape
+        dev = x.device
 
-        # 1. Amplitude scaling (preserves morphology shape)
-        if torch.rand(1).item() < 0.8:
-            scale = torch.empty(1, device=device).uniform_(0.5, 2.0)
-            x = x * scale
+        def mask(p):
+            return (torch.rand(B, 1, 1, device=dev) < p).float()
 
-        # 2. Temporal shift (small jitter)
-        if torch.rand(1).item() < 0.7:
-            shift = torch.randint(-250, 250, (1,)).item()  # ±0.5s at 500Hz
-            x = torch.roll(x, shift, dims=-1)
+        # Random crop (70-100%) + resize back: also varies apparent HR, which
+        # pushes the embedding to be HR-invariant (HR is conditioned separately).
+        crop = 0.7 + 0.3 * torch.rand(B, device=dev)
+        crop = torch.where(torch.rand(B, device=dev) < 0.5, crop, torch.ones_like(crop))
+        start = torch.rand(B, device=dev) * (1 - crop)
+        grid_x = (start[:, None] + crop[:, None] * torch.linspace(0, 1, T, device=dev)[None]) * 2 - 1
+        grid = torch.stack([grid_x, torch.zeros_like(grid_x)], dim=-1).unsqueeze(1)  # (B,1,T,2)
+        x = F.grid_sample(x.unsqueeze(2), grid, align_corners=True).squeeze(2)
 
-        # 3. Gaussian noise (recording artifacts)
-        if torch.rand(1).item() < 0.8:
-            sigma = torch.empty(1, device=device).uniform_(0.0, 0.02)
-            x = x + torch.randn_like(x) * sigma
+        # Temporal shift (circular, ±0.5 s)
+        shifts = torch.randint(-250, 251, (B,), device=dev)
+        shifts = torch.where(torch.rand(B, device=dev) < 0.7, shifts, torch.zeros_like(shifts))
+        idx = (torch.arange(T, device=dev)[None, :] - shifts[:, None]) % T
+        x = x.gather(2, idx.unsqueeze(1))
 
-        # 4. Baseline wander (low-frequency artifact)
-        if torch.rand(1).item() < 0.5:
-            T = x.shape[-1]
-            t = torch.linspace(0, 2 * 3.14159, T, device=device)
-            freq = torch.empty(1, device=device).uniform_(0.05, 0.5)
-            amplitude = torch.empty(1, device=device).uniform_(0.0, 0.1)
-            wander = amplitude * torch.sin(freq * t)
-            x = x + wander.unsqueeze(0)
+        # Gain, noise, baseline wander
+        x = x * (1 + mask(0.8) * (1.5 * torch.rand(B, 1, 1, device=dev) - 0.5))
+        x = x + mask(0.8) * 0.02 * torch.rand(B, 1, 1, device=dev) * torch.randn_like(x)
+        t = torch.linspace(0, 2 * math.pi, T, device=dev).view(1, 1, T)
+        freq = 0.05 + 0.45 * torch.rand(B, 1, 1, device=dev)
+        amp = 0.1 * torch.rand(B, 1, 1, device=dev)
+        x = x + mask(0.5) * amp * torch.sin(freq * t + 2 * math.pi * torch.rand(B, 1, 1, device=dev))
 
-        # 5. Random crop and resize
-        if torch.rand(1).item() < 0.5:
-            T = x.shape[-1]
-            crop_ratio = torch.empty(1).uniform_(0.7, 1.0).item()
-            crop_len = int(T * crop_ratio)
-            start = torch.randint(0, T - crop_len + 1, (1,)).item()
-            x_crop = x[:, start:start + crop_len]
-            x = F.interpolate(x_crop.unsqueeze(0), size=T, mode='linear', align_corners=False).squeeze(0)
-
-        # Re-normalize
-        x = (x - x.mean()) / (x.std() + 1e-8)
-        return x
+        return (x - x.mean(-1, keepdim=True)) / (x.std(-1, keepdim=True) + 1e-6)
 
 
-def create_contrastive_dataset(data_path, ptbxl_path='data/ptbxl_processed.npz', signal_length=2500):
-    """
-    Create dataset for contrastive learning.
-
-    Priority:
-      1. PTB-XL (if available) — 18K+ patients with real patient IDs
-      2. MIT-BIH forecasting data — 48 patients with approximate IDs
-      3. Synthetic fallback — 200 fake patients
-
-    Returns:
-        segments: (N, 1, signal_length) tensor
-        patient_ids: (N,) long tensor
-    """
-    # ── Try PTB-XL first (best: real patient IDs) ──
-    if os.path.exists(ptbxl_path):
-        print(f"📊 Loading PTB-XL contrastive data from {ptbxl_path}")
-        data = np.load(ptbxl_path)
-        segments = data['signals']  # (N, 1, 2500)
-        patient_ids = data['patient_ids']  # (N,) real patient IDs
-
-        # Also load MIT-BIH and combine if available
-        if os.path.exists(data_path):
-            print(f"   + Combining with MIT-BIH from {data_path}")
-            mitbih = np.load(data_path)
-            context = mitbih['context']
-            if context.shape[-1] == 1:
-                context = context.transpose(0, 2, 1)  # (N, 1, T)
-            # Truncate to signal_length if needed
-            if context.shape[-1] > signal_length:
-                context = context[:, :, :signal_length]
-            # MIT-BIH patient IDs: offset to avoid collision
-            max_pid = patient_ids.max() + 1
-            mitbih_pids = np.arange(len(context)) // 3 + max_pid
-            segments = np.concatenate([segments, context], axis=0)
-            patient_ids = np.concatenate([patient_ids, mitbih_pids], axis=0)
-
-        # Also load Chapman-Shaoxing if available
-        chapman_path = 'data/chapman_processed.npz'
-        if os.path.exists(chapman_path):
-            print(f"   + Combining with Chapman-Shaoxing from {chapman_path}")
-            chapman = np.load(chapman_path)
-            chapman_sigs = chapman['signals']
-            max_pid = patient_ids.max() + 1
-            chapman_pids = chapman['patient_ids'] + max_pid
-            segments = np.concatenate([segments, chapman_sigs], axis=0)
-            patient_ids = np.concatenate([patient_ids, chapman_pids], axis=0)
-
-        print(f"   = Total: {len(segments)} segments, {len(np.unique(patient_ids))} patients")
-
-        return torch.from_numpy(segments).float(), torch.from_numpy(patient_ids).long()
-
-    # ── Fallback: MIT-BIH only ──
-    if os.path.exists(data_path):
-        print(f"📊 Loading MIT-BIH contrastive data from {data_path}")
-        print(f"   ⚠️  PTB-XL not found at {ptbxl_path} — using MIT-BIH only")
-        data = np.load(data_path)
-        context = data['context']
-        if context.shape[-1] == 1:
-            context = context.transpose(0, 2, 1)
-        # Truncate to signal_length if needed
-        if context.shape[-1] > signal_length:
-            context = context[:, :, :signal_length]
-        segments = context
-        patient_ids = np.arange(len(segments)) // 3
-        return torch.from_numpy(segments).float(), torch.from_numpy(patient_ids).long()
-
-    # ── Synthetic fallback ──
-    print("📊 No real data found, generating synthetic contrastive data")
-    all_segments = []
-    patient_ids_list = []
-    for pid in range(200):
-        hr = np.random.uniform(60, 100)
-        amplitude_scale = np.random.uniform(0.5, 1.5)
-        t = np.linspace(0, 5, signal_length)
-        for seg in range(10):
-            signal = np.zeros(signal_length)
-            beat_dur = 60.0 / hr
-            for bs in np.arange(0, 5, beat_dur):
-                signal += amplitude_scale * np.exp(-((t - bs - 0.22)**2) / (2 * 0.008**2))
-                signal += 0.2 * amplitude_scale * np.exp(-((t - bs - 0.1)**2) / (2 * 0.02**2))
-                signal += 0.3 * amplitude_scale * np.exp(-((t - bs - 0.4)**2) / (2 * 0.04**2))
-            signal += np.random.normal(0, 0.01 * seg, signal_length)
-            signal = (signal - signal.mean()) / (signal.std() + 1e-8)
-            all_segments.append(signal.astype(np.float32))
-            patient_ids_list.append(pid)
-
-    segments = np.array(all_segments)[:, np.newaxis, :]
-    patient_ids = np.array(patient_ids_list)
-    return torch.from_numpy(segments).float(), torch.from_numpy(patient_ids).long()
+@torch.no_grad()
+def heldout_reid(encoder, context, future, device, n=1000, seed=0):
+    """Top-1 Re-ID: embed context and future of n held-out recordings and
+    check that each future's nearest context is its own."""
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(len(context), size=min(n, len(context)), replace=False)
+    encoder.eval()
+    zc = torch.cat([encoder(torch.from_numpy(context[idx[i:i + 256]]).unsqueeze(1).to(device))
+                    for i in range(0, len(idx), 256)])
+    zf = torch.cat([encoder(torch.from_numpy(future[idx[i:i + 256]]).unsqueeze(1).to(device))
+                    for i in range(0, len(idx), 256)])
+    sim = F.normalize(zf, dim=-1) @ F.normalize(zc, dim=-1).T
+    top1 = (sim.argmax(dim=1) == torch.arange(len(idx), device=device)).float().mean().item()
+    return top1, len(idx)
 
 
 def train_contrastive(args):
-    """Pre-train the identity encoder with contrastive learning."""
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     torch.manual_seed(args.seed)
-
-    print("🔬 Stage 0: Contrastive Pre-Training for Identity Encoder")
-    print("=" * 60)
-
-    # Model
-    model = ContrastiveFeatureExtractor(proj_dim=256).to(device)
-    params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"   Model: ContrastiveFeatureExtractor ({params:.1f}M params)")
-
-    # Data
-    segments, patient_ids = create_contrastive_dataset(args.data_path)
-    print(f"   Dataset: {len(segments)} segments, {len(torch.unique(patient_ids))} patients")
-
-    # Augmenter
-    augmenter = ECGAugmenter()
-
-    # Optimizer
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-
+    np.random.seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # Training
+    print('🔬 Stage 0: Supervised contrastive pre-training (patient identity)')
+    print('=' * 60)
+    data = load_all()
+    train_idx, val_idx = patient_split(data, args.val_split)
+    ctx, fut, groups = data['context'], data['future'], data['groups']
+    print(f'   Train: {len(train_idx):,} segments / {len(np.unique(groups[train_idx])):,} patients | '
+          f'held-out: {len(val_idx):,} segments')
+
+    tr_ctx = torch.from_numpy(ctx[train_idx]).unsqueeze(1)
+    tr_fut = torch.from_numpy(fut[train_idx]).unsqueeze(1)
+    tr_pid = torch.from_numpy(groups[train_idx])
+    # Rows where context == future (legacy self-recon files) still work: the
+    # two views are then two augmentations of one segment.
+
+    model = ContrastiveFeatureExtractor(proj_dim=256).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    steps_per_epoch = max(1, len(train_idx) // args.batch_size)
+    sched = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=args.lr,
+                                                total_steps=args.epochs * steps_per_epoch, pct_start=0.05)
+    aug = BatchECGAugmenter()
+    save_path = os.path.join(args.output_dir, 'feature_extractor_contrastive.pt')
+    best_reid = -1.0
+
     for epoch in range(args.epochs):
         model.train()
-        epoch_start = time.time()
-
-        # Shuffle
-        perm = torch.randperm(len(segments))
-        total_loss = 0.0
-        num_batches = 0
-
-        for i in range(0, len(segments) - args.batch_size, args.batch_size):
-            idx = perm[i:i + args.batch_size]
-            batch = segments[idx].to(device)
-
-            # Create two augmented views
-            view1 = torch.stack([augmenter(s) for s in batch])
-            view2 = torch.stack([augmenter(s) for s in batch])
-
-            # Forward through encoder + projection
-            z1 = model(view1, return_projection=True)
-            z2 = model(view2, return_projection=True)
-
-            # InfoNCE loss
-            loss = info_nce_loss(z1, z2, temperature=args.temperature)
-
-            optimizer.zero_grad()
+        t0 = time.time()
+        perm = torch.randperm(len(train_idx))
+        total, n = 0.0, 0
+        for s in range(0, steps_per_epoch * args.batch_size, args.batch_size):
+            b = perm[s:s + args.batch_size]
+            c = tr_ctx[b].to(device, non_blocking=True)
+            f = tr_fut[b].to(device, non_blocking=True)
+            pid = tr_pid[b].to(device)
+            z = model(torch.cat([aug(c), aug(f)], dim=0), return_projection=True)
+            loss = supcon_loss(z, torch.cat([pid, pid]), temperature=args.temperature)
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+            sched.step()
+            total += loss.item()
+            n += 1
 
-            total_loss += loss.item()
-            num_batches += 1
+        msg = f'Epoch {epoch + 1:03d}/{args.epochs} | SupCon {total / max(n, 1):.4f} | {time.time() - t0:.0f}s'
+        if (epoch + 1) % args.eval_every == 0 or epoch + 1 == args.epochs:
+            if len(val_idx) > 1:
+                reid, n_eval = heldout_reid(model.encoder, ctx[val_idx], fut[val_idx], device)
+                msg += f' | held-out Re-ID top-1 {reid * 100:.1f}% (n={n_eval}, chance {100 / n_eval:.2f}%)'
+                if reid > best_reid:
+                    best_reid = reid
+                    torch.save(model.encoder.state_dict(), save_path)
+                    msg += ' 💾'
+            else:
+                torch.save(model.encoder.state_dict(), save_path)
+        print(msg)
 
-        avg_loss = total_loss / max(num_batches, 1)
-        elapsed = time.time() - epoch_start
-
-        if (epoch + 1) % 10 == 0 or epoch == 0:
-            print(f"Epoch {epoch+1:03d}/{args.epochs} | "
-                  f"Loss: {avg_loss:.4f} | Time: {elapsed:.1f}s")
-
-    # Save only the encoder weights (discard projection head)
-    encoder_state = model.encoder.state_dict()
-    save_path = os.path.join(args.output_dir, "feature_extractor_contrastive.pt")
-    torch.save(encoder_state, save_path)
-    print(f"\n✅ Contrastive pre-training complete!")
-    print(f"💾 Encoder saved: {save_path}")
-    print(f"   Use this to initialize FeatureExtractorPT in train_dit.py")
+    if best_reid < 0:
+        torch.save(model.encoder.state_dict(), save_path)
+    print(f'\n✅ Encoder saved: {save_path} (best held-out Re-ID {max(best_reid, 0) * 100:.1f}%)')
 
 
-def parse_args():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--data_path', type=str, default='data/mitbih_forecasting.npz')
-    parser.add_argument('--epochs', type=int, default=100)
-    parser.add_argument('--batch_size', type=int, default=64)
-    parser.add_argument('--lr', type=float, default=3e-4)
-    parser.add_argument('--temperature', type=float, default=0.07)
-    parser.add_argument('--output_dir', type=str, default='checkpoints')
-    parser.add_argument('--seed', type=int, default=42)
-    return parser.parse_args()
+def parse_args(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument('--data_path', type=str, default=None, help='(unused; kept for compatibility)')
+    p.add_argument('--epochs', type=int, default=200)
+    p.add_argument('--batch_size', type=int, default=256)
+    p.add_argument('--lr', type=float, default=1e-3)
+    p.add_argument('--temperature', type=float, default=0.1)
+    p.add_argument('--val_split', type=float, default=0.1, help='Must match train_dit.py --val_split')
+    p.add_argument('--eval_every', type=int, default=10)
+    p.add_argument('--output_dir', type=str, default='checkpoints')
+    p.add_argument('--seed', type=int, default=42)
+    return p.parse_args(argv)
 
 
 if __name__ == '__main__':
-    args = parse_args()
-    train_contrastive(args)
+    train_contrastive(parse_args())

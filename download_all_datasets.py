@@ -107,7 +107,9 @@ def download_ptbxl():
 
     Uses wget (not wfdb) for reliable downloads. Only downloads:
     - ptbxl_database.csv (metadata)
-    - records100/ (100Hz LR records — sufficient for training)
+    - records500/ (500 Hz records, ~2.6 GB). The 100 Hz set is NOT sufficient:
+      a QRS complex is only ~10 samples at 100 Hz, so upsampled LR records
+      have blurred QRS morphology.
     """
     import subprocess
     import urllib.request
@@ -116,7 +118,7 @@ def download_ptbxl():
     print("=" * 60)
     print("📥 Downloading PTB-XL Dataset")
     print(f"   Target: {PTBXL_DIR}")
-    print(f"   Size: ~800 MB (21,837 records, 12-lead, 100Hz LR)")
+    print(f"   Size: ~2.6 GB (21,799 records, 12-lead, 500 Hz)")
     print("=" * 60)
 
     csv_path = os.path.join(PTBXL_DIR, 'ptbxl_database.csv')
@@ -135,14 +137,14 @@ def download_ptbxl():
     else:
         print("   ✅ CSV already exists, skipping.")
 
-    # Step 2: Download LR (100Hz) records via wget
-    lr_dir = os.path.join(PTBXL_DIR, 'records100')
+    # Step 2: Download 500 Hz records via wget
+    lr_dir = os.path.join(PTBXL_DIR, 'records500')
     existing_count = _count_hea_files(lr_dir)
 
     if existing_count > 20000:
-        print(f"   ✅ LR records already downloaded ({existing_count} records), skipping.")
+        print(f"   ✅ 500 Hz records already downloaded ({existing_count} records), skipping.")
     else:
-        print(f"   📦 Downloading LR records via wget... (found {existing_count} existing)")
+        print(f"   📦 Downloading 500 Hz records via wget... (found {existing_count} existing)")
         print(f"   This may take 30-60 minutes...")
         # wget -r: recursive, -N: timestamping, -c: continue partial,
         # -np: no parent, -nH: no host dir, --cut-dirs=3: skip physionet.org/files/ptb-xl/1.0.3/
@@ -152,12 +154,12 @@ def download_ptbxl():
             '-P', PTBXL_DIR,
             '-e', 'robots=off',
             '--no-verbose',
-            'https://physionet.org/files/ptb-xl/1.0.3/records100/'
+            'https://physionet.org/files/ptb-xl/1.0.3/records500/'
         ])
 
         lr_count = _count_hea_files(lr_dir)
         if lr_count > 15000:
-            print(f"   ✅ Downloaded {lr_count} LR records")
+            print(f"   ✅ Downloaded {lr_count} 500 Hz records")
         else:
             print(f"   ❌ Only got {lr_count} records (wget exit: {result.returncode})")
             success = False
@@ -257,94 +259,136 @@ def download_cpsc2018():
         return False
 
 
-def process_mitbih_forecasting(context_sec=10, future_sec=10, stride_sec=10):
+# ─── Processing (format_version 2) ──────────────────────────────────
+#
+# Every processed file holds CONTIGUOUS (context, future) pairs from one
+# recording — context = seconds 0-5, future = seconds 5-10 — resampled to
+# 500 Hz, lead II (MLII for MIT-BIH), each 5 s segment z-normalised.
+#
+# Run 5/6 files used context == future for PTB-XL/Chapman (the model was
+# conditioned on its own target), 100 Hz PTB-XL, and lead I. Files without
+# format_version == 2 are reprocessed automatically.
+
+FORMAT_VERSION = 2
+SEG = 2500           # 5 s at 500 Hz
+TARGET_FS = 500
+
+
+def _needs_processing(output_file):
+    if not os.path.exists(output_file):
+        return True
+    try:
+        d = np.load(output_file)
+        if 'format_version' in d.files and int(d['format_version']) == FORMAT_VERSION:
+            print(f"   ✅ {os.path.basename(output_file)} is up to date "
+                  f"(v{FORMAT_VERSION}, {len(d['context'])} pairs), skipping.")
+            return False
+    except Exception:
+        pass
+    print(f"   ♻️  {os.path.basename(output_file)} is an old format — reprocessing.")
+    return True
+
+
+def _zscore(x):
+    sd = x.std()
+    if not np.isfinite(sd) or sd < 1e-6:
+        return None
+    return ((x - x.mean()) / sd).astype(np.float32)
+
+
+def _to_500hz(sig, fs):
+    """Polyphase resampling (no FFT edge ringing)."""
+    from math import gcd
+    from scipy.signal import resample_poly
+    fs = int(round(fs))
+    if fs == TARGET_FS:
+        return sig
+    g = gcd(TARGET_FS, fs)
+    return resample_poly(sig, TARGET_FS // g, fs // g)
+
+
+def _pick_lead(record, preferred=('II', 'MLII')):
+    names = [n.strip().upper() for n in record.sig_name]
+    for want in preferred:
+        if want in names:
+            return names.index(want)
+    return None
+
+
+def _pair_from_signal(sig_500, start=0):
+    """Split [start, start+10 s) into z-normalised (context, future) or None."""
+    if len(sig_500) < start + 2 * SEG:
+        return None
+    seg = sig_500[start:start + 2 * SEG]
+    if np.isnan(seg).any():
+        seg = np.nan_to_num(seg, nan=0.0)
+    c, f = _zscore(seg[:SEG]), _zscore(seg[SEG:])
+    if c is None or f is None:
+        return None
+    return c, f
+
+
+def process_mitbih_forecasting(stride_sec=5):
     """
-    Process MIT-BIH records into (context, future) pairs for forecasting training.
-    Regenerates data/mitbih_forecasting.npz from the full 48-record set.
+    MIT-BIH -> contiguous 5 s context / 5 s future pairs (MLII, 500 Hz).
+    Windows of 10 s with a 5 s stride. Saves record_ids for patient-disjoint
+    splitting. Records without MLII (102, 104) are skipped for lead consistency.
     """
-    import scipy.signal
     import wfdb
 
     output_file = os.path.join(DATA_DIR, 'mitbih_forecasting.npz')
-    target_fs = 500
-
     print("=" * 60)
-    print("⚙️  Processing MIT-BIH for Forecasting")
-    print(f"   Context: {context_sec}s, Future: {future_sec}s, Stride: {stride_sec}s")
-    print(f"   Output: {output_file}")
+    print("⚙️  Processing MIT-BIH (MLII, 500 Hz, 5 s → 5 s pairs)")
     print("=" * 60)
+    if not _needs_processing(output_file):
+        return True
 
-    X_context = []
-    Y_future = []
-
-    native_fs = 360  # MIT-BIH native sampling rate
-    window_len = int((context_sec + future_sec) * native_fs)
-    split_idx = int(context_sec * native_fs)
-    stride = int(stride_sec * native_fs)
-    target_len = int(context_sec * target_fs)  # 5000 samples
-
+    ctx, fut, rids = [], [], []
+    stride = int(stride_sec * TARGET_FS)
     for rec in MITBIH_RECORDS:
         rec_path = os.path.join(MITBIH_DIR, rec)
-        hea_file = rec_path + '.hea'
-
-        if not os.path.exists(hea_file):
+        if not os.path.exists(rec_path + '.hea'):
             continue
-
         try:
             record = wfdb.rdrecord(rec_path)
-            signal = record.p_signal[:, 0]  # Lead I
-
-            # Normalize
-            signal = (signal - np.mean(signal)) / (np.std(signal) + 1e-8)
-
-            # Sliding window
-            for i in range(0, len(signal) - window_len, stride):
-                segment = signal[i:i + window_len]
-                past = segment[:split_idx]
-                future = segment[split_idx:]
-
-                # Resample to 500Hz
-                past_res = scipy.signal.resample(past, target_len)
-                future_res = scipy.signal.resample(future, target_len)
-
-                X_context.append(past_res.astype(np.float32))
-                Y_future.append(future_res.astype(np.float32))
-
+            lead = _pick_lead(record, ('MLII',))
+            if lead is None:
+                print(f"   ⏭️  {rec}: no MLII lead ({record.sig_name}) — skipped")
+                continue
+            sig = _to_500hz(record.p_signal[:, lead].astype(np.float64), record.fs)
+            n_before = len(ctx)
+            for st in range(0, len(sig) - 2 * SEG + 1, stride):
+                pair = _pair_from_signal(sig, st)
+                if pair is not None:
+                    ctx.append(pair[0]); fut.append(pair[1]); rids.append(int(rec))
+            print(f"   {rec}: {len(ctx) - n_before} pairs")
         except Exception as e:
             print(f"   ⚠️  Error processing {rec}: {e}")
 
-    X_context = np.array(X_context)[..., np.newaxis]  # (N, T, 1)
-    Y_future = np.array(Y_future)[..., np.newaxis]
-
-    print(f"   ✅ Created: {X_context.shape[0]} samples")
-    print(f"   Context: {X_context.shape}, Future: {Y_future.shape}")
-
-    np.savez_compressed(output_file, context=X_context, future=Y_future)
-    print(f"   💾 Saved: {output_file}")
-
+    if not ctx:
+        print("   ❌ No MIT-BIH pairs produced.")
+        return False
+    np.savez_compressed(output_file, context=np.stack(ctx), future=np.stack(fut),
+                        patient_ids=np.array(rids, dtype=np.int64),
+                        format_version=FORMAT_VERSION, lead='MLII', fs=TARGET_FS)
+    print(f"   💾 Saved {len(ctx)} pairs from {len(set(rids))} records → {output_file}")
     return True
 
 
 def process_ptbxl():
     """
-    Process PTB-XL into patient-indexed segments for contrastive learning
-    and conditional generation training.
-
-    Uses LR (100Hz) records preferentially since HR download may be incomplete.
-    All signals are resampled to 2500 samples (5s at 500Hz).
-
-    Outputs:
-        data/ptbxl_processed.npz — {signals, patient_ids}
+    PTB-XL -> one (context, future) pair per 10 s record: lead II, 500 Hz
+    (records500). Real patient_ids are kept for patient-disjoint splits and
+    supervised contrastive pre-training.
     """
     import pandas as pd
     import wfdb
-    from scipy.signal import resample as scipy_resample
 
     output_file = os.path.join(DATA_DIR, 'ptbxl_processed.npz')
-
-    if os.path.exists(output_file):
-        existing = np.load(output_file)
-        print(f"   ✅ PTB-XL already processed ({len(existing['signals'])} records), skipping.")
+    print("=" * 60)
+    print("⚙️  Processing PTB-XL (lead II, 500 Hz, 5 s → 5 s pairs)")
+    print("=" * 60)
+    if not _needs_processing(output_file):
         return True
 
     csv_path = os.path.join(PTBXL_DIR, 'ptbxl_database.csv')
@@ -352,188 +396,90 @@ def process_ptbxl():
         print("   ❌ PTB-XL not downloaded yet. Run download first.")
         return False
 
-    print("=" * 60)
-    print("⚙️  Processing PTB-XL")
-    print(f"   Output: {output_file}")
-    print("=" * 60)
-
-    # Load metadata
     df = pd.read_csv(csv_path)
-    total_records = len(df)
-    unique_patients = df['patient_id'].nunique()
-    print(f"   Records: {total_records}")
-    print(f"   Patients: {unique_patients}")
-
-    signals = []
-    patient_ids = []
-    failed = 0
-
-    for idx, row in df.iterrows():
-        try:
-            # Prefer LR (100Hz) since HR download may be incomplete
-            rec_path = None
-
-            # Try LR first (100Hz, 1000 samples for 10s)
-            if 'filename_lr' in row and pd.notna(row['filename_lr']):
-                lr_path = os.path.join(PTBXL_DIR, row['filename_lr'])
-                if os.path.exists(lr_path + '.hea'):
-                    rec_path = lr_path
-
-            # Fallback to HR (500Hz, 5000 samples for 10s)
-            if rec_path is None and 'filename_hr' in row and pd.notna(row['filename_hr']):
-                hr_path = os.path.join(PTBXL_DIR, row['filename_hr'])
-                if os.path.exists(hr_path + '.hea'):
-                    rec_path = hr_path
-
-            if rec_path is None:
-                failed += 1
-                continue
-
-            record = wfdb.rdrecord(rec_path)
-            sig = record.p_signal  # (T, num_leads)
-
-            # Use Lead I (column 0) for single-lead training
-            lead_I = sig[:, 0].astype(np.float64)
-
-            # Handle NaNs
-            if np.isnan(lead_I).any():
-                lead_I = np.nan_to_num(lead_I, nan=0.0)
-
-            # Normalize
-            std = lead_I.std()
-            if std < 1e-6:
-                failed += 1
-                continue
-            lead_I = (lead_I - lead_I.mean()) / (std + 1e-8)
-
-            # Resample to 2500 samples (5s at 500Hz)
-            # LR records are 1000 samples (10s at 100Hz) → take first 500 (5s) → resample to 2500
-            # HR records are 5000 samples (10s at 500Hz) → take first 2500 (5s)
-            fs = record.fs
-            five_sec_samples = int(5 * fs)
-            lead_5s = lead_I[:five_sec_samples]
-
-            if len(lead_5s) != 2500:
-                lead_5s = scipy_resample(lead_5s, 2500)
-
-            signals.append(lead_5s.astype(np.float32))
-            patient_ids.append(int(row['patient_id']))
-
-            if (idx + 1) % 5000 == 0:
-                print(f"   Processed {idx + 1}/{total_records} records... "
-                      f"({len(signals)} ok, {failed} failed)")
-
-        except Exception as e:
-            failed += 1
+    ctx, fut, pids = [], [], []
+    failed = missing = 0
+    for idx, row in enumerate(df.itertuples(index=False)):
+        rec_path = os.path.join(PTBXL_DIR, row.filename_hr)
+        if not os.path.exists(rec_path + '.hea'):
+            missing += 1
             continue
+        try:
+            record = wfdb.rdrecord(rec_path)
+            lead = _pick_lead(record, ('II',))
+            if lead is None:
+                failed += 1
+                continue
+            sig = _to_500hz(record.p_signal[:, lead].astype(np.float64), record.fs)
+            pair = _pair_from_signal(sig, 0)
+            if pair is None:
+                failed += 1
+                continue
+            ctx.append(pair[0]); fut.append(pair[1]); pids.append(int(row.patient_id))
+        except Exception:
+            failed += 1
+        if (idx + 1) % 5000 == 0:
+            print(f"   {idx + 1}/{len(df)} ... ({len(ctx)} ok, {failed} failed, {missing} missing)")
 
-    if len(signals) == 0:
-        print("   ❌ No records processed successfully. Check download logs.")
+    if missing > len(df) * 0.1:
+        print(f"   ⚠️  {missing} records500 files missing — is the 500 Hz download complete?")
+    if not ctx:
+        print("   ❌ No PTB-XL records processed.")
         return False
-
-    signals = np.array(signals)[:, np.newaxis, :]  # (N, 1, 2500)
-    patient_ids = np.array(patient_ids)
-
-    print(f"   ✅ Processed {len(signals)} records from {len(np.unique(patient_ids))} patients")
-    print(f"   ⚠️  {failed} records failed/skipped")
-    np.savez_compressed(output_file, signals=signals, patient_ids=patient_ids)
-    print(f"   💾 Saved: {output_file}")
-
+    np.savez_compressed(output_file, context=np.stack(ctx), future=np.stack(fut),
+                        patient_ids=np.array(pids, dtype=np.int64),
+                        format_version=FORMAT_VERSION, lead='II', fs=TARGET_FS)
+    print(f"   💾 Saved {len(ctx)} pairs from {len(set(pids))} patients "
+          f"({failed} failed, {missing} missing) → {output_file}")
     return True
 
 
 def process_chapman():
-    """
-    Process Chapman-Shaoxing into patient-indexed segments for training.
-    Outputs: data/chapman_processed.npz — {signals, patient_ids}
-    """
+    """Chapman-Shaoxing -> one (context, future) pair per record (lead II, 500 Hz)."""
     import wfdb
-    from scipy.signal import resample as scipy_resample
 
     output_file = os.path.join(DATA_DIR, 'chapman_processed.npz')
-
-    if os.path.exists(output_file):
-        existing = np.load(output_file)
-        print(f"   ✅ Chapman already processed ({len(existing['signals'])} records), skipping.")
+    print("=" * 60)
+    print("⚙️  Processing Chapman-Shaoxing (lead II, 500 Hz, 5 s → 5 s pairs)")
+    print("=" * 60)
+    if not _needs_processing(output_file):
         return True
-
     if not os.path.exists(CHAPMAN_DIR):
         print("   ❌ Chapman-Shaoxing not downloaded yet.")
         return False
 
-    print("=" * 60)
-    print("⚙️  Processing Chapman-Shaoxing")
-    print(f"   Output: {output_file}")
-    print("=" * 60)
-
-    # Find all .hea files in the directory (records may be in subdirectories)
-    hea_files = []
-    for root, dirs, files in os.walk(CHAPMAN_DIR):
-        for f in files:
-            if f.endswith('.hea'):
-                hea_files.append(os.path.join(root, f))
-
+    hea_files = sorted(os.path.join(r, f) for r, _, fs in os.walk(CHAPMAN_DIR)
+                       for f in fs if f.endswith('.hea'))
     print(f"   Found {len(hea_files)} records")
-
-    signals = []
-    patient_ids = []
+    ctx, fut, pids = [], [], []
     failed = 0
-
-    for i, hea_path in enumerate(hea_files):
+    for i, hea in enumerate(hea_files):
         try:
-            rec_path = hea_path[:-4]  # Remove .hea extension
-            record = wfdb.rdrecord(rec_path)
-            sig = record.p_signal  # (T, num_leads)
-
-            # Use Lead I (column 0)
-            lead_I = sig[:, 0].astype(np.float64)
-
-            if np.isnan(lead_I).any():
-                lead_I = np.nan_to_num(lead_I, nan=0.0)
-
-            std = lead_I.std()
-            if std < 1e-6:
+            record = wfdb.rdrecord(hea[:-4])
+            lead = _pick_lead(record, ('II',))
+            if lead is None:
                 failed += 1
                 continue
-            lead_I = (lead_I - lead_I.mean()) / (std + 1e-8)
-
-            # Resample to 2500 samples (5s at 500Hz)
-            fs = record.fs
-            five_sec_samples = int(5 * fs)
-            lead_5s = lead_I[:min(five_sec_samples, len(lead_I))]
-
-            if len(lead_5s) < 100:  # Too short
+            sig = _to_500hz(record.p_signal[:, lead].astype(np.float64), record.fs)
+            pair = _pair_from_signal(sig, 0)
+            if pair is None:
                 failed += 1
                 continue
-
-            if len(lead_5s) != 2500:
-                lead_5s = scipy_resample(lead_5s, 2500)
-
-            signals.append(lead_5s.astype(np.float32))
-            # Use record index as patient ID (one record per patient for Chapman)
-            patient_ids.append(i)
-
-            if (i + 1) % 2000 == 0:
-                print(f"   Processed {i + 1}/{len(hea_files)} records... "
-                      f"({len(signals)} ok, {failed} failed)")
-
+            ctx.append(pair[0]); fut.append(pair[1]); pids.append(i)  # one record per patient
         except Exception as e:
             failed += 1
             if failed <= 5:
-                print(f"   ⚠️  Record {i} failed: {e}")
-            continue
+                print(f"   ⚠️  {os.path.basename(hea)}: {e}")
+        if (i + 1) % 5000 == 0:
+            print(f"   {i + 1}/{len(hea_files)} ... ({len(ctx)} ok, {failed} failed)")
 
-    if len(signals) == 0:
-        print("   ❌ No valid signals found!")
+    if not ctx:
+        print("   ❌ No Chapman records processed.")
         return False
-
-    signals = np.array(signals)[:, np.newaxis, :]  # (N, 1, 2500)
-    patient_ids = np.array(patient_ids)
-
-    print(f"   ✅ Processed {len(signals)} records")
-    print(f"   ⚠️  {failed} records failed/skipped")
-    np.savez_compressed(output_file, signals=signals, patient_ids=patient_ids)
-    print(f"   💾 Saved: {output_file}")
+    np.savez_compressed(output_file, context=np.stack(ctx), future=np.stack(fut),
+                        patient_ids=np.array(pids, dtype=np.int64),
+                        format_version=FORMAT_VERSION, lead='II', fs=TARGET_FS)
+    print(f"   💾 Saved {len(ctx)} pairs ({failed} failed) → {output_file}")
     return True
 
 

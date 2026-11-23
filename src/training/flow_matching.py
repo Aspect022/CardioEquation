@@ -38,25 +38,40 @@ class FlowMatchingScheduler:
         dx/dt = v_θ(x_t, t)                   ODE integration from t=1 → t=0
         Using Euler: x_{t-Δt} = x_t - Δt * v_θ(x_t, t)
 
-    Optimal Transport coupling improves path straightness by pairing
-    noise samples with data samples that minimize transport cost.
+    NOTE: noise and data are paired independently (I-CFM / rectified flow).
+    There is no minibatch optimal-transport pairing here; for conditional
+    generation independent pairing is the standard choice (SD3, FlowECG).
+
+    Timestep sampling: 'logit_normal' (SD3, Esser et al. 2024) concentrates
+    training on intermediate t where the velocity is hardest to predict and
+    consistently beats uniform sampling for rectified flow. 'uniform' kept
+    for ablation.
     """
 
-    def __init__(self, sigma_min=1e-4):
+    def __init__(self, sigma_min=1e-4, t_sampling='logit_normal', ln_mean=0.0, ln_std=1.0):
         """
         Args:
-            sigma_min: Small noise floor to prevent numerical issues at t=0.
+            sigma_min: kept for API compatibility (unused).
+            t_sampling: 'logit_normal' or 'uniform'
+            ln_mean, ln_std: parameters of the logit-normal distribution
         """
         self.sigma_min = sigma_min
+        assert t_sampling in ('logit_normal', 'uniform'), t_sampling
+        self.t_sampling = t_sampling
+        self.ln_mean = ln_mean
+        self.ln_std = ln_std
 
-    def sample_t(self, batch_size, device):
+    def sample_t(self, batch_size, device, generator=None):
         """
-        Sample random timesteps t ~ U[0, 1] for training.
+        Sample training timesteps in (0, 1).
 
         Returns:
             t: (B,) continuous timestep in [0, 1]
         """
-        return torch.rand(batch_size, device=device)
+        if self.t_sampling == 'uniform':
+            return torch.rand(batch_size, device=device, generator=generator)
+        u = torch.randn(batch_size, device=device, generator=generator)
+        return torch.sigmoid(self.ln_mean + self.ln_std * u)
 
     def interpolate(self, x_0, x_1, t):
         """

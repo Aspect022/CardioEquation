@@ -116,6 +116,23 @@ class GPUBatchedHRExtractor:
 
         peak_lags = acf[:, lag_min:lag_max].argmax(dim=-1) + lag_min
 
+        # Harmonic correction: with irregular rhythms the 2×RR peak can beat the
+        # 1×RR peak. If the ACF at half the chosen lag is nearly as high, the
+        # true RR is the half lag (classic pitch-detection octave check).
+        for _ in range(2):
+            half = peak_lags // 2
+            ok = half >= lag_min
+            # search ±10% around the half lag for the local max
+            lo = (half.float() * 0.9).long().clamp(min=lag_min)
+            hi = (half.float() * 1.1).long().clamp(max=lag_max - 1)
+            idx = torch.arange(acf.shape[1], device=acf.device)[None, :]
+            in_win = (idx >= lo[:, None]) & (idx <= hi[:, None])
+            win_acf = acf.masked_fill(~in_win, -1e9)
+            half_val, half_lag = win_acf.max(dim=-1)
+            peak_val = acf.gather(1, peak_lags[:, None]).squeeze(1)
+            use_half = ok & (half_val > 0.7 * peak_val)
+            peak_lags = torch.where(use_half, half_lag, peak_lags)
+
         # Convert lag → HR (bpm)
         hr = (60.0 * self.fs / peak_lags.float()).clamp(self.hr_min, self.hr_max)
 
@@ -138,13 +155,90 @@ class GPUBatchedHRExtractor:
             end = min(start + self.batch_size, N)
             x = torch.from_numpy(ecg_array[start:end]).float().to(self.device)
             x_integ = self._preprocess(x)
-            hr_all[start:end] = self._fft_hr(x_integ).numpy()
+            hr_acf = self._fft_hr(x_integ)
+            x_edge = x_integ.clone()
+            x_edge[:, :50] = 0   # filter edge transients create spurious peaks
+            x_edge[:, -50:] = 0
+            hr_peak = self._peak_hr(x_edge, refractory_s=0.3)
+            # Hybrid: ACF is very accurate on regular rhythms; when it reads
+            # ~half the beat-count rate (bigeminy / irregular rhythms, where the
+            # ACF period is 2 beats), trust beat counting instead.
+            # Validated vs MIT-BIH cardiologist annotations (7 records, 2520 segs):
+            #   ACF only:  MAE 3.33 bpm, 5.7% half/double errors
+            #   hybrid:    MAE 2.40 bpm, 1.8% half/double errors
+            ratio = hr_acf / hr_peak
+            use_peak = torch.isfinite(hr_peak) & (ratio > 0.4) & (ratio < 0.65)
+            hr_all[start:end] = torch.where(use_peak, hr_peak, hr_acf).numpy()
 
         return hr_all
 
+    @torch.no_grad()
+    def _peak_hr(self, x_integ, refractory_s=0.25, rel_thresh=0.3):
+        """
+        Beat counting on the Pan-Tompkins envelope (batched):
+        local maxima above rel_thresh × the segment's 98th-percentile envelope,
+        separated by ≥ refractory_s. HR = 60 · (n−1) / (t_last − t_first).
+        Returns NaN where fewer than 3 beats are found.
+
+        Validated on MIT-BIH vs cardiologist annotations (see final_run_changes.md).
+        """
+        B, T = x_integ.shape
+        k = int(refractory_s * self.fs) | 1
+        pooled = F.max_pool1d(x_integ.unsqueeze(1), k, stride=1, padding=k // 2).squeeze(1)[:, :T]
+        ref = torch.quantile(x_integ, 0.98, dim=1, keepdim=True)
+        is_peak = (x_integ == pooled) & (x_integ > rel_thresh * ref)
+        idx = torch.arange(T, device=x_integ.device).expand(B, T)
+        n = is_peak.sum(dim=1)
+        first = torch.where(is_peak, idx, torch.full_like(idx, T)).min(dim=1).values
+        last = torch.where(is_peak, idx, torch.full_like(idx, -1)).max(dim=1).values
+        span = (last - first).float()
+        hr = 60.0 * self.fs * (n - 1).float() / span.clamp(min=1)
+        hr = torch.where((n >= 3) & (span > 0), hr, torch.full_like(hr, float('nan')))
+        hr = torch.where(torch.isfinite(hr), hr.clamp(self.hr_min, self.hr_max), hr)
+        return hr.cpu()
+
+
+def _as_2d(x):
+    x = x.astype(np.float32)
+    if x.ndim == 3:
+        x = x[:, 0, :] if x.shape[1] == 1 else x[:, :, 0]
+    return x[:, :2500]
+
 
 def process_npz_file(npz_path, extractor):
-    """Process a single .npz file: extract HR + save back."""
+    """
+    Add HR labels to a processed .npz and save it back.
+
+    Format v2 (context/future): writes hr_future (label for the GENERATION
+    TARGET), hr_context, and hr_labels (= hr_future, back-compat).
+    Legacy files (signals only): writes hr_labels from signals.
+    Only the first 5 s (2500 samples) — what the model sees — is used.
+    """
+    p = Path(npz_path)
+    if not p.exists():
+        print(f"  ⏭️  Skipping {npz_path} (not found)")
+        return
+    data = np.load(npz_path, allow_pickle=False)
+    out = {k: data[k] for k in data.files}
+    if 'future' in out and 'context' in out:
+        print(f"\n📊 {npz_path}: future {out['future'].shape}, context {out['context'].shape}")
+        hr_f = extractor.extract_dataset(_as_2d(out['future']))
+        hr_c = extractor.extract_dataset(_as_2d(out['context']))
+        out['hr_future'], out['hr_context'], out['hr_labels'] = hr_f, hr_c, hr_f
+        print(f"   future HR: mean={hr_f.mean():.1f}, std={hr_f.std():.1f}, "
+              f"range=[{hr_f.min():.0f}, {hr_f.max():.0f}] | "
+              f"|future-context| median={np.median(np.abs(hr_f - hr_c)):.1f} bpm")
+    else:
+        key = 'signals' if 'signals' in out else data.files[0]
+        hr = extractor.extract_dataset(_as_2d(out[key]))
+        out['hr_labels'] = hr
+        print(f"   legacy file — hr_labels from '{key}': mean={hr.mean():.1f}, std={hr.std():.1f}")
+    np.savez_compressed(str(p), **out)
+    print(f"   ✅ Saved → {npz_path}")
+
+
+def _legacy_process_npz_file(npz_path, extractor):
+    """(old implementation, unused)"""
     p = Path(npz_path)
     if not p.exists():
         print(f"  ⏭️  Skipping {npz_path} (not found)")
@@ -186,6 +280,7 @@ def process_npz_file(npz_path, extractor):
 
 
 if __name__ == "__main__":
+    import sys as _sys
     print("=" * 60)
     print("CardioEquation — GPU HR Precompute")
     print("=" * 60)
@@ -194,7 +289,7 @@ if __name__ == "__main__":
     print(f"Device: {extractor.device}")
 
     # Process all dataset files
-    npz_files = [
+    npz_files = _sys.argv[1:] or [
         "data/mitbih_forecasting.npz",
         "data/ptbxl_processed.npz",
         "data/chapman_processed.npz",

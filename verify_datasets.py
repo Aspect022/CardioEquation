@@ -147,6 +147,13 @@ def check_mitbih_forecasting(checker):
             "Forecasting data has 'context' and 'future' arrays", True,
             f"context: {context.shape}, future: {future.shape}"
         )
+        checker.check(
+            "MIT-BIH format v2 (MLII, 500 Hz, contiguous pairs, record ids)",
+            'format_version' in data.files and int(data['format_version']) == 2,
+            "re-run: python download_all_datasets.py --process" if 'format_version' not in data.files else ""
+        )
+        checker.check("MIT-BIH has future-segment HR labels", 'hr_future' in data.files,
+                      "" if 'hr_future' in data.files else "run: python src/data/precompute_hr.py")
 
         checker.check(
             "Sufficient training samples (>100)",
@@ -214,10 +221,15 @@ def check_ptbxl(checker):
     processed_path = os.path.join(DATA_DIR, 'ptbxl_processed.npz')
     if os.path.exists(processed_path):
         data = np.load(processed_path)
+        is_v2 = 'format_version' in data.files and int(data['format_version']) == 2
+        key = 'context' if 'context' in data.files else 'signals'
         checker.check(
-            "PTB-XL processed data",  True,
-            f"signals: {data['signals'].shape}, patients: {len(np.unique(data['patient_ids']))}"
+            "PTB-XL processed data (format v2: 500 Hz, lead II, context/future pairs)", is_v2,
+            f"{key}: {data[key].shape}, patients: {len(np.unique(data['patient_ids']))}"
+            + ("" if is_v2 else " — LEGACY format, re-run: python download_all_datasets.py --process")
         )
+        checker.check("PTB-XL has future-segment HR labels", 'hr_future' in data.files,
+                      "" if 'hr_future' in data.files else "run: python src/data/precompute_hr.py")
     else:
         checker.warn("PTB-XL not processed yet",
                       "Run: python download_all_datasets.py --process")

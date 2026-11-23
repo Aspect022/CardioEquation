@@ -1,116 +1,33 @@
 """
-V3 Loss Functions for CardioEquation (PyTorch)
-================================================
-Multi-component loss for diffusion / flow matching training.
+Loss Functions for CardioEquation (PyTorch)
+============================================
+Multi-component loss for flow matching / diffusion training.
 
-Run 6 Changes:
-  - Added SoftDTW loss for QRS temporal fidelity (addresses 45% compression)
-  - Added qrs_segment_dtw_loss: extracts QRS segments + applies Soft-DTW
-  - Identity SNR floor: identity always gets >= 30% gradient even at high noise
-  - HR loss restructured: only fires at low-noise timesteps (t < 0.2)
-  - combined_diffusion_loss signature updated for Run 6 weights
-  - w_identity: 0.5 → 1.5
-  - w_spectral: 0.0001 → 0.00001
+Final-run changes (vs Run 6 draft):
+  - Per-sample clarity weighting of auxiliary losses (was a batch-mean
+    weight ~0.5 for every batch, i.e. no timestep weighting at all).
+  - All loss terms computed in fp32 regardless of autocast.
+  - HR loss rewritten as a target-lag autocorrelation loss. The old soft-argmax
+    HR estimator badly under-read high heart rates (75->62, 160->86 bpm on
+    clean synthetic ECG), so its gradient pointed the wrong way.
+  - hr_variance_loss removed from training (it received a detached input, so it
+    never produced a gradient — it only added a constant to the logged loss).
+  - Soft-DTW is now the Soft-DTW *divergence* (raw Soft-DTW is not zero for
+    identical inputs and can be negative).
+  - Added supervised contrastive loss (SupCon) for patient-level identity.
 """
+
+import math
 
 import torch
 import torch.nn.functional as F
-import math
 
 
-def noise_mse_loss(noise_true, noise_pred):
-    """Standard diffusion denoising loss."""
-    return F.mse_loss(noise_pred, noise_true)
+# ── Soft-DTW ────────────────────────────────────────────────────────────────
 
-
-def signal_mse_loss(clean, reconstructed):
-    """Reconstruction fidelity in signal space."""
-    return F.mse_loss(reconstructed, clean)
-
-
-def cosine_identity_loss(feature_extractor, clean_signal, recon_signal):
-    """
-    Identity preservation loss via cosine similarity.
-    Ensures generated ECG has the same patient identity as the ground truth.
-
-    Args:
-        feature_extractor: Pre-trained identity encoder (B, 1, T) → (B, 512)
-        clean_signal: Ground truth clean ECG (B, 1, T)
-        recon_signal: Reconstructed/generated ECG (B, 1, T)
-    """
-    with torch.no_grad():
-        feat_true = feature_extractor(clean_signal)
-    feat_pred = feature_extractor(recon_signal)
-
-    # Cosine similarity → loss = 1 - cos_sim
-    cos_sim = F.cosine_similarity(feat_true, feat_pred, dim=-1)
-    return (1.0 - cos_sim).mean()
-
-
-def spectral_loss(clean, reconstructed):
-    """
-    Spectral loss in frequency domain.
-    Preserves frequency characteristics (heart rate, wave morphology).
-    """
-    fft_clean = torch.fft.rfft(clean.squeeze(1))
-    fft_recon = torch.fft.rfft(reconstructed.squeeze(1))
-    return F.mse_loss(fft_recon.abs(), fft_clean.abs())
-
-
-def correlation_loss(clean, reconstructed):
-    """
-    Pearson correlation loss.
-    Scale-invariant measure of waveform similarity.
-    """
-    # Flatten to (B, T)
-    c = clean.view(clean.shape[0], -1)
-    r = reconstructed.view(reconstructed.shape[0], -1)
-
-    # Center
-    c_centered = c - c.mean(dim=1, keepdim=True)
-    r_centered = r - r.mean(dim=1, keepdim=True)
-
-    # Pearson correlation
-    cov = (c_centered * r_centered).mean(dim=1)
-    std_c = c.std(dim=1)
-    std_r = r.std(dim=1)
-
-    corr = cov / (std_c * std_r + 1e-8)
-    return (1.0 - corr).mean()
-
-
-def morphology_gradient_loss(clean, reconstructed):
-    """
-    Morphology loss via 1st and 2nd derivative matching.
-
-    Preserves sharp QRS slopes and P/T-wave curvatures by penalizing
-    differences in the signal's first derivative (slope) and second
-    derivative (curvature). This is more effective than MSE for
-    high-frequency transients like the QRS complex.
-    """
-    # Squeeze channel dim: (B, 1, T) → (B, T)
-    c = clean.squeeze(1)
-    r = reconstructed.squeeze(1)
-
-    # 1st derivative (slope) — preserves QRS sharpness
-    gen_grad = torch.diff(r, dim=-1)
-    real_grad = torch.diff(c, dim=-1)
-    grad_loss = F.mse_loss(gen_grad, real_grad)
-
-    # 2nd derivative (curvature) — preserves P/T wave shapes
-    gen_curv = torch.diff(gen_grad, dim=-1)
-    real_curv = torch.diff(real_grad, dim=-1)
-    curv_loss = F.mse_loss(gen_curv, real_curv)
-
-    return grad_loss + 0.1 * curv_loss
-
-
-# ── Run 6: Soft-DTW Loss for QRS Temporal Fidelity ───────────────────────
-
-# Try to import GPU-accelerated Soft-DTW (pip install pysdtw)
 _SOFT_DTW_CUDA_AVAILABLE = False
 try:
-    import pysdtw
+    import pysdtw  # GPU Soft-DTW (pip install pysdtw)
     _SOFT_DTW_CUDA_AVAILABLE = True
 except ImportError:
     pass
@@ -118,172 +35,105 @@ except ImportError:
 
 def _soft_dtw_forward_vectorized(D, gamma=0.1):
     """
-    Compute Soft-DTW distance using anti-diagonal vectorized DP.
-
-    Instead of O(N*M) sequential Python iterations, this processes
-    each anti-diagonal in a single batched tensor operation.
-    For an N×M matrix there are N+M-1 anti-diagonals, each computed
-    in one vectorized step → ~50× faster than nested loops.
-
-    Fallback for when soft-dtw-cuda is not installed.
+    Soft-DTW via anti-diagonal vectorised DP (fallback when pysdtw is absent).
 
     Args:
-        D: (B, N, M) pairwise distance matrix between sequences
-        gamma: smoothing parameter (smaller = more like hard DTW)
+        D: (B, N, M) pairwise squared-distance matrix
     Returns:
-        sdtw: (B,) soft DTW distances
+        (B,) soft-DTW values
     """
     B, N, M = D.shape
-    device = D.device
-    INF = 1e9
-
-    # Pad R with an extra row and column of infinity
-    R = torch.full((B, N + 1, M + 1), INF, device=device, dtype=D.dtype)
+    R = torch.full((B, N + 1, M + 1), 1e9, device=D.device, dtype=D.dtype)
     R[:, 0, 0] = 0.0
-
-    # Process anti-diagonals: for diagonal d, all (i, j) where i+j = d
-    for d in range(1, N + M + 1):
-        # Valid (i, j) indices on this diagonal
-        i_start = max(1, d - M)
-        i_end = min(N, d - 1)
-
+    for d in range(2, N + M + 1):
+        i_start, i_end = max(1, d - M), min(N, d - 1)
         if i_start > i_end:
             continue
-
-        i_indices = torch.arange(i_start, i_end + 1, device=device)
-        j_indices = d - i_indices  # j = d - i, guaranteed 1 <= j <= M
-
-        # Gather the three predecessors for all cells on this diagonal
-        r_diag = R[:, i_indices - 1, j_indices - 1]  # (B, num_cells)
-        r_up   = R[:, i_indices - 1, j_indices]       # (B, num_cells)
-        r_left = R[:, i_indices,     j_indices - 1]    # (B, num_cells)
-
-        # Stack and compute soft-min
-        costs = torch.stack([r_diag, r_up, r_left], dim=-1)  # (B, num_cells, 3)
-        soft_min = -gamma * torch.logsumexp(-costs / gamma, dim=-1)  # (B, num_cells)
-
-        # Add distance and store
-        d_vals = D[:, i_indices - 1, j_indices - 1]  # (B, num_cells)
-        R[:, i_indices, j_indices] = d_vals + soft_min
-
+        i = torch.arange(i_start, i_end + 1, device=D.device)
+        j = d - i
+        costs = torch.stack([R[:, i - 1, j - 1], R[:, i - 1, j], R[:, i, j - 1]], dim=-1)
+        soft_min = -gamma * torch.logsumexp(-costs / gamma, dim=-1)
+        R[:, i, j] = D[:, i - 1, j - 1] + soft_min
     return R[:, N, M]
 
 
-def soft_dtw_loss(x, y, gamma=0.1):
-    """
-    Differentiable Soft-DTW distance between two batched 1D signals.
-
-    Uses GPU-accelerated soft-dtw-cuda when available (pip install soft-dtw-cuda),
-    falls back to anti-diagonal vectorized PyTorch implementation.
-
-    For QRS segments (~100 samples), this is fast enough for training on A100.
-
-    Args:
-        x: (B, L1) — generated QRS segments
-        y: (B, L2) — reference QRS segments
-        gamma: smoothing temperature (0.1 recommended for ECG)
-    Returns:
-        loss: scalar — mean Soft-DTW distance across batch
-    """
+def _soft_dtw_raw(x, y, gamma=0.1):
+    """Per-sequence Soft-DTW. x: (B, L1), y: (B, L2) -> (B,)"""
     if _SOFT_DTW_CUDA_AVAILABLE and x.is_cuda:
-        # GPU-accelerated path (pysdtw)
-        # SoftDTW expects (B, L, 1) for 1D signals
         sdtw_fn = pysdtw.SoftDTW(gamma=gamma, use_cuda=True)
-        return sdtw_fn(x.unsqueeze(-1), y.unsqueeze(-1)).mean()
-
-    # Vectorized fallback (anti-diagonal DP)
-    D = (x.unsqueeze(2) - y.unsqueeze(1)).pow(2)  # (B, L1, L2)
-    sdtw = _soft_dtw_forward_vectorized(D, gamma)
-    return sdtw.mean()
+        return sdtw_fn(x.unsqueeze(-1), y.unsqueeze(-1))
+    D = (x.unsqueeze(2) - y.unsqueeze(1)).pow(2)
+    return _soft_dtw_forward_vectorized(D, gamma)
 
 
-def _detect_r_peaks_simple(signal, fs=500.0, min_distance_ms=300):
+def soft_dtw_loss(x, y, gamma=0.1, reduction='mean'):
     """
-    Simple differentiable-friendly R-peak detection for QRS extraction.
+    Soft-DTW divergence (Blondel, Mensch & Vert, 2021):
+        D(x, y) = sdtw(x, y) - 0.5 * (sdtw(x, x) + sdtw(y, y))
+    Non-negative and zero iff x == y, unlike raw Soft-DTW.
+    """
+    d = _soft_dtw_raw(x, y, gamma) - 0.5 * (
+        _soft_dtw_raw(x, x, gamma) + _soft_dtw_raw(y, y, gamma).detach()
+    )
+    return d.mean() if reduction == 'mean' else d
 
-    Not used in gradient computation — only for indexing QRS segments.
 
-    Args:
-        signal: (T,) 1D numpy or tensor — single ECG signal
-        fs: sampling frequency
-        min_distance_ms: minimum RR interval in ms
+def qrs_segment_dtw_loss(clean, recon, fs=500.0, gamma=0.1, window_ms=100, max_windows=4):
+    """
+    Soft-DTW divergence on fixed-stride 200 ms windows (GPU only, no R-peak
+    detection). Windows are z-normalised.
+
     Returns:
-        peaks: list of R-peak indices
-    """
-    if isinstance(signal, torch.Tensor):
-        signal = signal.detach().cpu().numpy()
-
-    min_dist = int(fs * min_distance_ms / 1000)
-
-    # Simple peak detection: find local maxima above threshold
-    threshold = signal.mean() + 0.6 * signal.std()
-    peaks = []
-
-    for i in range(1, len(signal) - 1):
-        if (signal[i] > signal[i-1] and
-            signal[i] > signal[i+1] and
-            signal[i] > threshold):
-            if not peaks or (i - peaks[-1]) >= min_dist:
-                peaks.append(i)
-
-    return peaks
-
-
-def qrs_segment_dtw_loss(clean, recon, fs=500.0, gamma=0.1, window_ms=100):
-    """
-    GPU-only Soft-DTW loss on fixed-stride QRS-width windows.
-
-    Run 6 optimization: Instead of per-sample CPU R-peak detection
-    (which causes GPU→CPU sync stalls), we extract overlapping windows
-    at fixed cardiac intervals and compute DTW on a random subset.
-
-    This stays entirely on GPU and eliminates the CPU bottleneck.
-
-    Args:
-        clean: (B, 1, T) — ground truth clean ECG
-        recon: (B, 1, T) — reconstructed/predicted ECG (x_0_pred)
-        fs: sampling frequency
-        gamma: Soft-DTW smoothing parameter
-        window_ms: window width in ms (±window_ms around center)
-    Returns:
-        loss: scalar DTW loss averaged across sampled windows
+        (B,) per-sample loss
     """
     B, _, T = clean.shape
-    window_samples = int(fs * window_ms / 1000)  # 50 samples for 100ms
-    window_size = 2 * window_samples  # 100 samples total
-    stride = int(fs * 0.2)  # 200ms stride ≈ half a typical QRS interval
-
+    window_size = 2 * int(fs * window_ms / 1000)
+    stride = int(fs * 0.2)
     if T < window_size + stride:
-        return torch.tensor(0.0, device=clean.device)
+        return torch.zeros(B, device=clean.device)
 
-    # Extract all windows using unfold (stays on GPU, no CPU sync)
-    clean_1d = clean[:, 0, :]  # (B, T)
-    recon_1d = recon[:, 0, :]  # (B, T)
+    cw = clean[:, 0, :].unfold(1, window_size, stride)
+    rw = recon[:, 0, :].unfold(1, window_size, stride)
+    n = cw.shape[1]
+    if n > max_windows:
+        idx = torch.randperm(n, device=clean.device)[:max_windows]
+        cw, rw = cw[:, idx], rw[:, idx]
+    W = cw.shape[1]
+    cw = cw.reshape(B * W, window_size)
+    rw = rw.reshape(B * W, window_size)
+    cw = (cw - cw.mean(-1, keepdim=True)) / (cw.std(-1, keepdim=True) + 1e-6)
+    rw = (rw - rw.mean(-1, keepdim=True)) / (rw.std(-1, keepdim=True) + 1e-6)
+    return soft_dtw_loss(rw, cw, gamma=gamma, reduction='none').view(B, W).mean(dim=1)
 
-    # Unfold into overlapping windows: (B, num_windows, window_size)
-    clean_windows = clean_1d.unfold(1, window_size, stride)  # (B, W, L)
-    recon_windows = recon_1d.unfold(1, window_size, stride)
 
-    num_windows = clean_windows.shape[1]
+# ── Per-sample auxiliary losses ─────────────────────────────────────────────
 
-    # Subsample to limit compute: max 4 windows per sample
-    max_windows = min(4, num_windows)
-    if num_windows > max_windows:
-        indices = torch.randperm(num_windows, device=clean.device)[:max_windows]
-        clean_windows = clean_windows[:, indices, :]  # (B, 4, L)
-        recon_windows = recon_windows[:, indices, :]
+def _per_sample_mse(a, b):
+    return (a - b).pow(2).flatten(1).mean(dim=1)
 
-    # Reshape to batch all windows together: (B*W, L)
-    Bw = clean_windows.shape[0] * clean_windows.shape[1]
-    clean_flat = clean_windows.reshape(Bw, window_size)
-    recon_flat = recon_windows.reshape(Bw, window_size)
 
-    # Normalize each window
-    clean_flat = (clean_flat - clean_flat.mean(dim=-1, keepdim=True)) / (clean_flat.std(dim=-1, keepdim=True) + 1e-8)
-    recon_flat = (recon_flat - recon_flat.mean(dim=-1, keepdim=True)) / (recon_flat.std(dim=-1, keepdim=True) + 1e-8)
+def _per_sample_correlation_loss(clean, recon):
+    c = clean.flatten(1)
+    r = recon.flatten(1)
+    c = c - c.mean(dim=1, keepdim=True)
+    r = r - r.mean(dim=1, keepdim=True)
+    corr = (c * r).mean(dim=1) / (c.pow(2).mean(dim=1).sqrt() * r.pow(2).mean(dim=1).sqrt() + 1e-8)
+    return 1.0 - corr
 
-    # Single batched Soft-DTW call
-    return soft_dtw_loss(recon_flat, clean_flat, gamma=gamma)
+
+def _per_sample_morphology_loss(clean, recon):
+    """1st derivative (QRS slopes) + 0.1 × 2nd derivative (P/T curvature)."""
+    c = clean.squeeze(1)
+    r = recon.squeeze(1)
+    gc, gr = torch.diff(c, dim=-1), torch.diff(r, dim=-1)
+    cc, cr = torch.diff(gc, dim=-1), torch.diff(gr, dim=-1)
+    return (gr - gc).pow(2).mean(dim=1) + 0.1 * (cr - cc).pow(2).mean(dim=1)
+
+
+def _per_sample_spectral_loss(clean, recon):
+    fc = torch.fft.rfft(clean.squeeze(1)).abs()
+    fr = torch.fft.rfft(recon.squeeze(1)).abs()
+    return (fr - fc).pow(2).mean(dim=1)
 
 
 def combined_diffusion_loss(
@@ -296,222 +146,185 @@ def combined_diffusion_loss(
     w_soft_dtw=0.0,
     identity_snr_floor=0.3,
     use_flow_matching=False,
+    sample_mask=None,
 ):
     """
-    Full multi-component loss for CardioEquation Run 6.
+    Multi-component loss with PER-SAMPLE clarity weighting.
 
-    Run 6 Changes:
-        - w_identity: 0.5 → 1.5 (3× increase for ReID)
-        - w_spectral: 0.0001 → 0.00001 (reduce gradient consumption)
-        - identity_snr_floor: new, ensures identity >= 30% gradient
-        - w_soft_dtw: Soft-DTW loss for QRS temporal fidelity
-        - t_normalized: used for timestep-aware auxiliary losses
-        - use_flow_matching: when True, noise_true/noise_pred are velocities
+    Each sample's auxiliary loss is scaled by its own signal clarity:
+        flow matching: w_i = 1 - t_i      DDPM: w_i = alpha_bar_i
+    Identity uses max(w_i, identity_snr_floor).
 
-    Components:
-        1. Primary loss (noise MSE or velocity MSE) — weight 1.0
-        2. Signal MSE (reconstruction fidelity) — weight 1.0  (SNR-weighted)
-        3. Identity cosine loss — weight 1.5  (SNR-weighted with floor 0.3)
-        4. Spectral FFT loss — weight 1e-5  (SNR-weighted)
-        5. Correlation loss (shape preservation) — weight 0.2  (SNR-weighted)
-        6. Morphology gradient loss (QRS slope) — weight 0.3  (SNR-weighted)
-        7. Soft-DTW loss (QRS temporal fidelity) — weight 0.0-0.3 (warmup)
-
+    Args:
+        noise_true/noise_pred: velocity (flow matching) or noise (DDPM) target/prediction
+        clean_signal: (B, 1, T) ground-truth x0
+        recon_signal: (B, 1, T) model's x0 estimate
+        sample_mask: optional (B,) bool — samples included in the identity loss
+                     (exclude CFG-dropped samples: they had no identity input)
     Returns:
-        total_loss: scalar tensor
-        loss_dict: dict of individual loss components for logging
+        total_loss (scalar), loss_dict (detached batch means for logging)
     """
-    # Individual losses
-    l_noise = F.mse_loss(noise_pred, noise_true)  # Works for both ε and v
-    l_signal = signal_mse_loss(clean_signal, recon_signal)
-    l_spectral = spectral_loss(clean_signal, recon_signal)
-    l_correlation = correlation_loss(clean_signal, recon_signal)
-    l_morphology = morphology_gradient_loss(clean_signal, recon_signal)
+    noise_true = noise_true.float()
+    noise_pred = noise_pred.float()
+    clean_signal = clean_signal.float()
+    recon_signal = recon_signal.float()
+    B = clean_signal.shape[0]
+    device = clean_signal.device
 
-    l_identity = torch.tensor(0.0, device=noise_true.device)
-    if feature_extractor is not None:
-        l_identity = cosine_identity_loss(
-            feature_extractor, clean_signal, recon_signal
-        )
-
-    # Soft-DTW loss (only when weight > 0 — has overhead from R-peak detection)
-    l_soft_dtw = torch.tensor(0.0, device=noise_true.device)
-    if w_soft_dtw > 0:
-        l_soft_dtw = qrs_segment_dtw_loss(
-            clean_signal, recon_signal, fs=500.0, gamma=0.1
-        )
-
-    # SNR weight: mean of alpha_bar_t across the batch (scalar)
-    # For flow matching: use (1 - t) as proxy for signal clarity
     if alpha_bar_t is not None:
-        snr_w = alpha_bar_t.mean().clamp(min=0.0, max=1.0)
+        clarity = alpha_bar_t.float().reshape(B).clamp(0.0, 1.0)
     elif t_normalized is not None:
-        # Flow matching: signal clarity ≈ (1 - t)
-        snr_w = (1.0 - t_normalized.mean()).clamp(min=0.0, max=1.0)
+        clarity = (1.0 - t_normalized.float().reshape(B)).clamp(0.0, 1.0)
     else:
-        snr_w = 1.0  # Fallback: no weighting
+        clarity = torch.ones(B, device=device)
+    id_clarity = clarity.clamp(min=identity_snr_floor)
 
-    # Identity SNR weight: apply FLOOR so identity always gets gradient
-    identity_snr = max(snr_w.item() if isinstance(snr_w, torch.Tensor) else snr_w,
-                       identity_snr_floor)
+    l_noise = F.mse_loss(noise_pred, noise_true)
+    l_signal = _per_sample_mse(recon_signal, clean_signal)
+    l_spectral = _per_sample_spectral_loss(clean_signal, recon_signal)
+    l_correlation = _per_sample_correlation_loss(clean_signal, recon_signal)
+    l_morphology = _per_sample_morphology_loss(clean_signal, recon_signal)
 
-    # Primary loss — always active at full weight
-    total = w_noise * l_noise
+    l_identity = torch.zeros(B, device=device)
+    if feature_extractor is not None:
+        with torch.no_grad():
+            f_true = feature_extractor(clean_signal).float()
+        f_pred = feature_extractor(recon_signal).float()
+        l_identity = 1.0 - F.cosine_similarity(f_true, f_pred, dim=-1)
+    id_mask = sample_mask.float() if sample_mask is not None else torch.ones(B, device=device)
 
-    # Auxiliary losses — SNR-weighted
-    total = total + snr_w * w_signal * l_signal
-    total = total + identity_snr * w_identity * l_identity  # FLOOR applied
-    total = total + snr_w * w_spectral * l_spectral
-    total = total + snr_w * w_correlation * l_correlation
-    total = total + snr_w * w_morphology * l_morphology
-    total = total + snr_w * w_soft_dtw * l_soft_dtw
+    l_soft_dtw = torch.zeros(B, device=device)
+    if w_soft_dtw > 0:
+        l_soft_dtw = qrs_segment_dtw_loss(clean_signal, recon_signal, fs=500.0, gamma=0.1)
 
-    # Build loss dict for W&B/TensorBoard logging
+    aux = (w_signal * l_signal
+           + w_spectral * l_spectral
+           + w_correlation * l_correlation
+           + w_morphology * l_morphology
+           + w_soft_dtw * l_soft_dtw)
+    total = (w_noise * l_noise
+             + (clarity * aux).mean()
+             + w_identity * (id_clarity * id_mask * l_identity).sum() / id_mask.sum().clamp(min=1.0))
+
     loss_dict = {
         'primary_loss': l_noise.detach(),
-        'signal_mse': l_signal.detach(),
-        'identity': l_identity.detach(),
-        'spectral': l_spectral.detach(),
-        'correlation': l_correlation.detach(),
-        'morphology': l_morphology.detach(),
-        'soft_dtw': l_soft_dtw.detach(),
-        'snr_weight': snr_w if isinstance(snr_w, float) else snr_w.detach(),
-        'identity_snr': identity_snr,
+        'signal_mse': l_signal.mean().detach(),
+        'identity': l_identity.mean().detach(),
+        'spectral': l_spectral.mean().detach(),
+        'correlation': l_correlation.mean().detach(),
+        'morphology': l_morphology.mean().detach(),
+        'soft_dtw': l_soft_dtw.mean().detach(),
+        'clarity_mean': clarity.mean().detach(),
     }
-
     return total, loss_dict
 
 
+# ── Contrastive losses ──────────────────────────────────────────────────────
+
 def info_nce_loss(z_i, z_j, temperature=0.07):
+    """SimCLR InfoNCE between two views (kept for compatibility)."""
+    logits = torch.matmul(z_i, z_j.T) / temperature
+    labels = torch.arange(len(z_i), device=z_i.device)
+    return (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels)) / 2.0
+
+
+def supcon_loss(z, labels, temperature=0.1):
     """
-    InfoNCE contrastive loss for patient identity pre-training.
+    Supervised contrastive loss (Khosla et al., 2020).
+
+    Every other sample in the batch with the same patient id is a positive, so
+    the encoder learns PATIENT identity instead of "this exact segment"
+    (plain SimCLR only treats two augmentations of one segment as positives).
 
     Args:
-        z_i, z_j: (B, D) L2-normalized projection vectors
-                  from two augmented views of the same patient segments
-        temperature: Sharpness of distribution (0.07 default for ECG)
+        z: (N, D) L2-normalised embeddings
+        labels: (N,) integer patient ids
     """
-    # Already L2-normalized
-    logits = torch.matmul(z_i, z_j.T) / temperature  # (B, B)
-    labels = torch.arange(len(z_i), device=z_i.device)
+    N = z.shape[0]
+    sim = torch.matmul(z, z.T) / temperature
+    self_mask = torch.eye(N, dtype=torch.bool, device=z.device)
+    sim = sim.masked_fill(self_mask, float('-inf'))
+    pos = (labels[:, None] == labels[None, :]) & ~self_mask
+    log_prob = sim - torch.logsumexp(sim, dim=1, keepdim=True)
+    n_pos = pos.sum(dim=1)
+    valid = n_pos > 0
+    mean_log_prob_pos = log_prob.masked_fill(~pos, 0.0).sum(dim=1) / n_pos.clamp(min=1)
+    return -(mean_log_prob_pos[valid]).mean()
 
-    loss_ij = F.cross_entropy(logits, labels)
-    loss_ji = F.cross_entropy(logits.T, labels)
 
-    return (loss_ij + loss_ji) / 2.0
+# ── HR loss ─────────────────────────────────────────────────────────────────
 
+def _normalised_acf(x):
+    """x: (B, T) -> (B, T) autocorrelation normalised by zero-lag (fp32)."""
+    x = x.float()
+    x = x - x.mean(dim=-1, keepdim=True)
+    T = x.shape[-1]
+    n_fft = 2 ** math.ceil(math.log2(2 * T - 1))
+    X = torch.fft.rfft(x, n=n_fft)
+    acf = torch.fft.irfft(X.real ** 2 + X.imag ** 2, n=n_fft)[:, :T]
+    return acf / (acf[:, :1] + 1e-8)
 
-# ── Run 6: HR-specific losses (restructured) ──────────────────────────────
 
 class DifferentiableHRLoss(torch.nn.Module):
     """
-    Differentiable HR estimation via FFT autocorrelation + soft argmax.
+    Target-lag autocorrelation HR loss.
 
-    Run 6 Change: Added timestep gating — HR loss only fires at
-    low-noise timesteps where x_0_pred is reliable enough to extract HR.
-    At high noise (t > t_gate), the HR estimate is just noise → useless gradient.
+    For target HR, read the ACF at the target RR lag L* = fs*60/HR (Gaussian
+    window of ±rel_width) and require:
+        ACF(L*)   high  -> signal repeats every L*        (rules out HR/2 and wrong HR)
+        ACF(L*/2) low   -> signal does NOT repeat at L*/2  (rules out 2×HR)
+    No argmax, so no harmonic bias. Verified on synthetic ECG: the minimum
+    over candidate targets is the true HR at 50/75/110/150 bpm.
 
-    Pipeline:
-        1. Check timestep gate (skip if t > t_gate)
-        2. Zero-mean signal
-        3. FFT autocorrelation (Wiener-Khinchin theorem)
-        4. Soft argmax over physiological lag window
-        5. Convert soft lag → HR (bpm)
-        6. L1 loss against target HR
+    Only samples with t < t_gate (x0 estimate is clean enough) and a valid
+    target (hr_target > 0; CFG-dropped samples use -1) contribute.
 
-    Args:
-        fs: Sampling frequency (Hz)
-        hr_min: Minimum physiological HR (bpm)
-        hr_max: Maximum physiological HR (bpm)
-        softmax_temp: Temperature for soft argmax (higher = sharper)
-        t_gate: Timestep threshold — only compute HR loss when t < t_gate
-                For DDPM: t < 200/1000 = 0.2. For CFM: t < 0.2 (same meaning:
-                low noise region where x_0_pred is clean enough).
+    Returns (loss, hr_est) — hr_est is a detached estimate for logging only.
     """
 
-    def __init__(self, fs=500.0, hr_min=30.0, hr_max=200.0, softmax_temp=10.0,
-                 t_gate=0.2):
+    def __init__(self, fs=500.0, hr_min=30.0, hr_max=200.0, softmax_temp=None,
+                 t_gate=0.2, rel_width=0.04):
         super().__init__()
         self.fs = fs
         self.hr_min = hr_min
         self.hr_max = hr_max
-        self.temp = softmax_temp
         self.t_gate = t_gate
-        self.lag_min = int(fs * 60.0 / hr_max)   # ~150 samples for 200bpm
-        self.lag_max = int(fs * 60.0 / hr_min)    # ~1000 samples for 30bpm
+        self.rel_width = rel_width
+        self.lag_min = int(fs * 60.0 / hr_max)
+        self.lag_max = int(fs * 60.0 / hr_min)
+
+    def _window_mean(self, acf, center):
+        T = acf.shape[-1]
+        lags = torch.arange(T, device=acf.device, dtype=acf.dtype)[None, :]
+        c = center[:, None]
+        w = torch.exp(-0.5 * ((lags - c) / (self.rel_width * c)) ** 2)
+        return (w * acf).sum(-1) / (w.sum(-1) + 1e-8)
+
+    @torch.no_grad()
+    def estimate_hr(self, ecg):
+        """Highest ACF peak in the physiological range, corrected for the
+        2×RR harmonic. Detached; for logging only."""
+        acf = _normalised_acf(ecg.squeeze(1))
+        T = acf.shape[-1]
+        hi = min(self.lag_max, T - 1)
+        lag = acf[:, self.lag_min:hi].argmax(dim=-1) + self.lag_min
+        half = (lag // 2).clamp(min=self.lag_min)
+        half_val = acf.gather(1, half[:, None]).squeeze(1)
+        peak_val = acf.gather(1, lag[:, None]).squeeze(1)
+        use_half = (lag // 2 >= self.lag_min) & (half_val > 0.8 * peak_val)
+        lag = torch.where(use_half, half, lag)
+        return (60.0 * self.fs / lag.float()).clamp(self.hr_min, self.hr_max)
 
     def forward(self, ecg, hr_target, t_normalized, weight=1.0):
-        """
-        Args:
-            ecg: (B, 1, T) generated/predicted ECG signal (x_0_pred)
-            hr_target: (B,) target HR in bpm
-            t_normalized: (B,) normalized timestep [0, 1]
-            weight: scalar weight for the loss (used for warmup ramp)
+        hr_target = hr_target.float()
+        valid = (t_normalized.float() < self.t_gate) & (hr_target > 0)
+        hr_est = self.estimate_hr(ecg)
+        if not bool(valid.any()):
+            return ecg.float().sum() * 0.0, hr_est
 
-        Returns:
-            loss: scalar
-            hr_estimated: (B,) estimated HR in bpm (detached)
-        """
-        # ── Timestep gating (Run 6) ──
-        # Only compute HR loss for samples where t < t_gate (low noise)
-        low_noise_mask = t_normalized < self.t_gate  # (B,)
-
-        if not low_noise_mask.any():
-            # All samples are at high noise — return zero loss
-            dummy_hr = torch.full_like(hr_target, 75.0)
-            return torch.tensor(0.0, device=ecg.device, requires_grad=True), dummy_hr
-
-        # Squeeze channel: (B, 1, T) → (B, T)
-        x = ecg.squeeze(1)
-        x = x - x.mean(dim=-1, keepdim=True)  # Zero-mean
-
-        B, T = x.shape
-
-        # FFT autocorrelation (Wiener-Khinchin)
-        n_fft = 2 ** math.ceil(math.log2(2 * T - 1))
-        X = torch.fft.rfft(x, n=n_fft)
-        acf = torch.fft.irfft(X.real**2 + X.imag**2, n=n_fft)[:, :T]
-        acf = acf / (acf[:, 0:1] + 1e-8)  # Normalize by zero-lag
-
-        # Extract window in physiological lag range
-        lag_max = min(self.lag_max, T - 1)
-        window = acf[:, self.lag_min:lag_max]  # (B, W)
-
-        # Soft argmax: weighted sum of lag indices
-        lags = torch.arange(
-            window.shape[-1], device=x.device, dtype=x.dtype
-        ) + self.lag_min  # (W,)
-        weights = F.softmax(self.temp * window, dim=-1)  # (B, W)
-        soft_lag = (weights * lags).sum(dim=-1)  # (B,)
-
-        # Convert lag → HR (bpm)
-        hr_est = (60.0 * self.fs / (soft_lag + 1e-6)).clamp(
-            self.hr_min, self.hr_max
-        )
-
-        # L1 loss — ONLY for low-noise samples (gated)
-        # Mask the loss: only compute for samples where t < t_gate
-        hr_error = (hr_est - hr_target.float()).abs()
-        gated_error = hr_error * low_noise_mask.float()
-        n_valid = low_noise_mask.sum().clamp(min=1)
-        loss = gated_error.sum() / n_valid
-
-        return weight * loss, hr_est.detach()
-
-
-def hr_variance_loss(hr_estimated, target_std=47.0, weight=1.0):
-    """
-    Penalizes when batch HR std drops below target.
-
-    Real ECG HR std = 47.4 bpm. When generated ECGs collapse to
-    similar heart rates, this loss pushes the model to diversify.
-
-    Args:
-        hr_estimated: (B,) estimated HR values in bpm
-        target_std: target standard deviation (bpm)
-        weight: scalar weight
-
-    Returns:
-        loss: scalar (0 if std >= target_std)
-    """
-    return weight * torch.relu(target_std - hr_estimated.std())
+        acf = _normalised_acf(ecg.squeeze(1))
+        L = self.fs * 60.0 / hr_target.clamp(self.hr_min, self.hr_max)
+        per_sample = (1.0 - self._window_mean(acf, L)) + F.relu(self._window_mean(acf, L / 2))
+        v = valid.float()
+        loss = (per_sample * v).sum() / v.sum()
+        return weight * loss, hr_est

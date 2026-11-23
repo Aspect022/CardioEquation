@@ -58,10 +58,17 @@ class HREmbedding(nn.Module):
     range [30, 200] bpm.
     """
 
-    def __init__(self, hidden_dim=256, hr_min=30.0, hr_max=200.0):
+    def __init__(self, hidden_dim=256, hr_min=30.0, hr_max=200.0, scale=1000.0):
         super().__init__()
         self.hr_min = hr_min
         self.hr_max = hr_max
+        # The sinusoid frequencies span [1e-4, 1]; an input in [0, 1] would only
+        # excite the lowest few features (60 vs 80 bpm were nearly identical).
+        # Scaling to [0, 1000] matches standard DiT timestep practice.
+        self.scale = scale
+        # Learned "no HR" embedding used for CFG (hr_bpm < 0 means null).
+        # Previously null was 75 bpm, which is indistinguishable from a real 75.
+        self.null_emb = nn.Parameter(torch.zeros(hidden_dim))
         self.register_buffer(
             "freqs",
             torch.exp(-math.log(10000) * torch.arange(hidden_dim // 2) / (hidden_dim // 2))
@@ -73,11 +80,15 @@ class HREmbedding(nn.Module):
         )
 
     def forward(self, hr):
-        # hr: (B,) bpm values
+        # hr: (B,) bpm values; negative values mean "unconditional" (CFG null)
+        is_null = hr < 0
         hr_norm = ((hr - self.hr_min) / (self.hr_max - self.hr_min)).clamp(0, 1)
-        args = hr_norm[:, None] * self.freqs[None]  # (B, dim/2)
+        args = (hr_norm * self.scale)[:, None] * self.freqs[None]  # (B, dim/2)
         emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)  # (B, dim)
-        return self.mlp(emb)  # (B, hidden_dim)
+        out = self.mlp(emb)  # (B, hidden_dim)
+        if is_null.any():
+            out = torch.where(is_null[:, None], self.null_emb.to(out.dtype).expand_as(out), out)
+        return out
 
 
 class ConditioningProjector(nn.Module):
@@ -135,9 +146,10 @@ class IdentityTokenizer(nn.Module):
         # LayerNorm on the output tokens for stable cross-attention
         self.norm = nn.LayerNorm(d_model)
 
-        # Zero-init the final projection so identity starts as no-op
-        nn.init.zeros_(self.proj[-1].weight)
-        nn.init.zeros_(self.proj[-1].bias)
+        # NOTE: the final projection must NOT be zero-initialised. The cross-
+        # attention gate is already zero-init (identity starts as a no-op); if the
+        # tokens are also zero, the gate's gradient is exactly zero and the whole
+        # identity pathway can never learn (verified: all grads == 0 forever).
 
     def forward(self, identity):
         """
@@ -192,6 +204,7 @@ class IdentityCrossAttention(nn.Module):
             query=h,
             key=id_tokens,
             value=id_tokens,
+            need_weights=False,
         )
         # Gated residual — gate starts at 0, learned during training
         x = x + self.gate * cross_out
@@ -296,7 +309,7 @@ class ECGDiTBlock(nn.Module):
         # --- Self-Attention sub-block (timestep + HR modulated) ---
         h = self.norm1(x)
         h = h * (1 + gamma1.unsqueeze(1)) + beta1.unsqueeze(1)
-        attn_out, _ = self.attn(h, h, h)
+        attn_out, _ = self.attn(h, h, h, need_weights=False)
         x = x + alpha1.unsqueeze(1) * attn_out
 
         # --- Identity Cross-Attention sub-block (Run 6) ---
@@ -331,8 +344,12 @@ class DiTECG(nn.Module):
         cond_hidden=256,
         id_num_tokens=8,
         dropout=0.0,
+        time_scale=1000.0,
     ):
         super().__init__()
+        # t arrives in [0, 1]; the sinusoidal embedding needs ~[0, 1000] to
+        # resolve nearby timesteps (t=0.10 vs 0.12 differed by 0.05 in L2 before).
+        self.time_scale = time_scale
         self.signal_length = signal_length
         self.in_channels = in_channels
         self.patch_size = patch_size
@@ -399,12 +416,12 @@ class DiTECG(nn.Module):
         """
         B = x.shape[0]
 
-        # Default HR if not provided (neutral = 75 bpm)
+        # No HR given -> unconditional (learned null embedding)
         if hr_bpm is None:
-            hr_bpm = torch.full((B,), 75.0, device=x.device)
+            hr_bpm = torch.full((B,), -1.0, device=x.device)
 
         # Compute conditioning embeddings
-        t_emb = self.time_embed(t)              # (B, hidden_dim)
+        t_emb = self.time_embed(t.float() * self.time_scale)  # (B, hidden_dim)
         hr_emb = self.hr_embed(hr_bpm)           # (B, hidden_dim)
 
         # Project timestep + HR through AdaLN heads (NO identity here)
@@ -422,13 +439,16 @@ class DiTECG(nn.Module):
             x = block(x, combined_cond, id_tokens=id_tokens)
 
         # Final projection
-        final_mod = self.final_adaLN(combined_cond)  # (B, 2*D)
-        gamma_f, beta_f = final_mod.chunk(2, dim=-1)
-        x = self.final_norm(x)
-        x = x * (1 + gamma_f.unsqueeze(1)) + beta_f.unsqueeze(1)
-
-        # Unpatchify back to signal
-        x = self.unpatch(x)  # (B, C, T)
+        # Run the output head in fp32: under bf16 autocast the predicted
+        # velocity is quantised to ~3 significant digits, which swamps the
+        # sample-to-sample differences the derivative/morphology losses rely on.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            final_mod = self.final_adaLN(combined_cond.float())  # (B, 2*D)
+            gamma_f, beta_f = final_mod.chunk(2, dim=-1)
+            x = self.final_norm(x)
+            x = x * (1 + gamma_f.unsqueeze(1)) + beta_f.unsqueeze(1)
+            x = self.unpatch(x)  # (B, C, T)
         return x
 
     def forward_with_cfg(self, x, t, cond, hr_bpm=None, guidance_scale=2.0):
@@ -441,14 +461,47 @@ class DiTECG(nn.Module):
         # Conditioned pass
         eps_cond = self.forward(x, t, cond, hr_bpm=hr_bpm)
 
-        # Unconditioned pass (null identity + neutral HR)
+        # Unconditioned pass (null identity + learned null HR, signalled by -1)
         null_cond = torch.zeros_like(cond)
-        null_hr = torch.full_like(hr_bpm, 75.0) if hr_bpm is not None else None
+        null_hr = torch.full((x.shape[0],), -1.0, device=x.device)
         eps_uncond = self.forward(x, t, null_cond, hr_bpm=null_hr)
 
         # Guided prediction
         eps_guided = eps_uncond + guidance_scale * (eps_cond - eps_uncond)
         return eps_guided
+
+
+# ─── Checkpoint loading ─────────────────────────────────────────────────────
+
+def load_dit_weights(model, path, prefer_ema=True, map_location='cpu'):
+    """
+    Load DiT weights from any checkpoint format produced by train_dit.py.
+
+    - Full checkpoints ({'model', 'ema', ...}): starts from 'model' (which also
+      holds buffers) and overlays the EMA shadow params when prefer_ema=True.
+    - Plain state dicts (dit_ecg_ema_final.pt): loaded directly.
+
+    Loads with strict=True so architecture mismatches fail loudly instead of
+    silently leaving layers randomly initialised.
+
+    Returns: a string describing which weights were loaded.
+    """
+    ckpt = torch.load(path, map_location=map_location, weights_only=False)
+    source = 'plain state_dict'
+    if isinstance(ckpt, dict) and 'model' in ckpt:
+        state = dict(ckpt['model'])
+        source = 'raw training weights'
+        ema = ckpt.get('ema')
+        if prefer_ema and isinstance(ema, dict) and 'shadow_params' in ema:
+            state.update(ema['shadow_params'])
+            source = 'EMA weights'
+    elif isinstance(ckpt, dict) and 'model_state_dict' in ckpt:
+        state = ckpt['model_state_dict']
+    else:
+        state = ckpt
+    state = {k.replace('module.', '').replace('_orig_mod.', ''): v for k, v in state.items()}
+    model.load_state_dict(state, strict=True)
+    return source
 
 
 # ─── Factory functions ───────────────────────────────────────────────────────

@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
-from src.models.dit_ecg import dit_ecg_b, dit_ecg_s
+from src.models.dit_ecg import dit_ecg_b, dit_ecg_s, load_dit_weights
 from src.models.feature_extractor_pt import FeatureExtractorPT
 from src.training.noise_scheduler import CosineNoiseScheduler
 from src.training.flow_matching import FlowMatchingScheduler
@@ -54,16 +54,9 @@ class ECGPipelineV2:
         else:
             self.model = dit_ecg_b()
 
-        # Handle different checkpoint formats
-        ckpt = torch.load(dit_weights_path, map_location=self.device, weights_only=True)
-        if isinstance(ckpt, dict) and 'model' in ckpt:
-            state = ckpt['model']
-        elif isinstance(ckpt, dict) and 'ema' in ckpt:
-            state = ckpt['ema']
-        else:
-            state = ckpt
-        state = {k.replace('module.', ''): v for k, v in state.items()}
-        self.model.load_state_dict(state, strict=False)
+        # Any train_dit.py checkpoint format; prefers EMA weights; strict loading
+        loaded = load_dit_weights(self.model, dit_weights_path, prefer_ema=True, map_location='cpu')
+        print(f"  Loaded {loaded} from {dit_weights_path}")
         self.model = self.model.to(self.device)
         self.model.eval()
 
@@ -73,7 +66,7 @@ class ECGPipelineV2:
             fe_ckpt = torch.load(fe_weights_path, map_location=self.device, weights_only=True)
             if isinstance(fe_ckpt, dict) and 'model_state_dict' in fe_ckpt:
                 fe_ckpt = fe_ckpt['model_state_dict']
-            self.fe.load_state_dict(fe_ckpt, strict=False)
+            self.fe.load_state_dict(fe_ckpt, strict=True)
         self.fe = self.fe.to(self.device)
         self.fe.eval()
 
@@ -127,7 +120,7 @@ class ECGPipelineV2:
             num_steps: sampling steps (20 for CFM, 50 for DDIM)
             guidance_scale: CFG scale (2.0 recommended for Run 6)
             num_samples: Number of ECG samples to generate
-            target_hr: Target HR in bpm (None = 75 bpm default)
+            target_hr: Target HR in bpm (None = unconditional HR, learned null embedding)
         Returns:
             generated: (num_samples, T) numpy array — generated ECG signals
         """

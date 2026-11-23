@@ -146,8 +146,9 @@ def compute_morphological_metrics(signals, fs=500):
 
 def compute_hr_mae(real_signals, fake_signals, fs=500):
     """
-    Heart Rate Mean Absolute Error between real and generated signals.
-    Target: < 5 BPM.
+    |mean(real HR) - mean(generated HR)| — a population statistic, NOT a
+    per-sample MAE (name kept for backward compatibility). For conditioning
+    fidelity use the per-sample error in evaluate_dit.py.
     """
     real_metrics = compute_morphological_metrics(real_signals, fs)
     fake_metrics = compute_morphological_metrics(fake_signals, fs)
@@ -258,6 +259,10 @@ class ECGEvaluator:
         results['fake_morphology'] = fake_morph
 
         if 'hr_mean' in real_morph and 'hr_mean' in fake_morph:
-            results['HR_MAE'] = abs(real_morph['hr_mean'] - fake_morph['hr_mean'])
+            # NOTE: this is |mean(real HR) - mean(generated HR)|, a population
+            # statistic — NOT a per-sample MAE. evaluate_dit.py reports the
+            # per-sample HR error against each sample's conditioning target.
+            results['HR_mean_abs_diff'] = abs(real_morph['hr_mean'] - fake_morph['hr_mean'])
+            results['HR_MAE'] = results['HR_mean_abs_diff']  # legacy key
 
         return results
