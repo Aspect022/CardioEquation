@@ -126,3 +126,31 @@ bash run_all.sh           # setup → tests → smoke (DDP) → data → encoder
 | Beat counting only | **MAE 2.22**, 90.6% within 5 bpm | MAE 3.44 |
 
 The errors are concentrated in arrhythmic MIT-BIH records (203, 208, 233, 232). Beat counting wins on MIT-BIH, but the hybrid wins on MIMIC, which is about 85% of the training data, so the hybrid is kept. Report HR metrics per source, and stratify by rhythm (sinus vs. not) in the paper.
+
+---
+
+# Unattended 4-day campaign (2026-12-11)
+
+```bash
+bash launch.sh          # detaches; asks for the .env.enc passphrase once; blocks system sleep
+bash status.sh          # stage table, latest epoch per model, GPU/disk/RAM, last log lines
+```
+
+The campaign is a fresh identity encoder followed by DiT-ECG **B → L → XL**, one after another. Each model is evaluated on held-out patients and gets a report, plus a local git commit after every model.
+
+| Failure | What happens |
+|---|---|
+| GPU out of memory | The micro batch is measured at start-up, counting optimizer, EMA and DDP memory. If an OOM still happens, the run restarts with half the micro batch and more accumulation, so the global batch stays 1024. |
+| Host RAM exhausted (OOM-killer) | Restart with 60% of patients (deterministic), and data-loader workers set to 0. |
+| Shared-memory / data-loader crash | Restart with `num_workers 0`. |
+| Hung process (NCCL, deadlock) | A collective now times out after 30 min. A watchdog also kills any training that prints nothing for 3 h. Both cases resume from the last epoch. |
+| NaN/Inf gradients | The step is skipped. After 200 skips the run restarts from the last checkpoint. |
+| Any other crash | Up to 8 resumed attempts per model. If all fail, the campaign moves on to the next model. |
+| Time | Each model gets a share of the remaining time, proportional to its FLOPs. Training measures its epoch time and fits the epoch count and cosine LR to its deadline. Unused time rolls over to the next model. |
+| Disk | Periodic snapshots hold EMA weights only, and only the newest 3 are kept. A failed save warns and training continues. MIMIC raw files are deleted after processing. MIMIC is skipped if less than 180 GB is free. |
+| MIMIC download slow or failing | Runs in the background with 3 retries and a 10 h cap; otherwise training goes ahead without it. |
+| Encoder fails | Retries with batch 1024 → 512 → 256. If all fail, the DiTs train without identity conditioning (recorded in the status). |
+| Multi-GPU fails in smoke | The campaign falls back to 1 GPU. |
+| W&B down or no key | Logging failures are ignored; TensorBoard and local logs continue. |
+
+The W&B key travels as `.env.enc` (AES-256-CBC, PBKDF2-SHA256, 600k iterations), created with `bash scripts/encrypt_env.sh` on the dev machine. Only the ciphertext is committed.

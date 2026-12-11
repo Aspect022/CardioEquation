@@ -118,6 +118,21 @@ def parse_args(argv=None):
     p.add_argument('--val_max_batches', type=int, default=0, help='0 = full validation set')
     # ── Augmentation ──
     p.add_argument('--no_augment', action='store_true')
+    # ── Unattended-run robustness ──
+    p.add_argument('--deadline', type=float, default=0.0,
+                   help='Unix time by which training must finish; epochs are fitted to it (0 = none)')
+    p.add_argument('--auto_batch', action='store_true',
+                   help='Probe the largest micro batch that fits GPU memory (incl. optimizer/EMA/DDP overhead)')
+    p.add_argument('--max_micro_batch', type=int, default=128, help='Upper bound for --auto_batch')
+    p.add_argument('--target_global_batch', type=int, default=0,
+                   help='Keep this effective batch (micro x accum x GPUs); 0 = use --batch_size/--accum_steps')
+    p.add_argument('--keep_checkpoints', type=int, default=3, help='Periodic (EMA-only) checkpoints kept')
+    p.add_argument('--val_samples', type=int, default=0,
+                   help='Validation samples per epoch across all GPUs (overrides --val_max_batches; 0 = off)')
+    p.add_argument('--data_fraction', type=float, default=1.0,
+                   help='Keep this fraction of PATIENTS (RAM fallback; deterministic)')
+    p.add_argument('--max_nonfinite_steps', type=int, default=200,
+                   help='Abort (for a supervised restart from the last checkpoint) after this many skipped steps')
     args = p.parse_args(argv)
     if args.no_bf16:
         args.use_bf16 = False
@@ -127,10 +142,14 @@ def parse_args(argv=None):
 
 
 def get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps):
+    """total_steps may be an int or a dict {'total': int} that can be changed later
+    (used to re-fit the schedule to a wall-clock deadline)."""
+    ref = total_steps if isinstance(total_steps, dict) else {'total': total_steps}
+
     def lr_lambda(step):
         if step < warmup_steps:
             return float(step) / float(max(1, warmup_steps))
-        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = float(step - warmup_steps) / float(max(1, ref['total'] - warmup_steps))
         return max(0.0, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
@@ -226,6 +245,12 @@ def build_datasets(args):
     else:
         print('📊 Loading real ECG sources')
         data = load_all(verbose=is_main())
+        if args.data_fraction < 1.0:
+            g = data['groups'].astype(np.int64)
+            keep = ((g * 2654435761) % 10_000) < int(args.data_fraction * 10_000)
+            for k in ('context', 'future', 'hr', 'groups', 'local_groups', 'source'):
+                data[k] = data[k][keep]
+            print(f'   ⚠️  RAM fallback: keeping {args.data_fraction:.0%} of patients -> {keep.sum():,} segments')
         ctx, fut = data['context'], data['future']
         hr = fill_missing_hr(data['hr'], default=NULL_HR)  # unknown HR -> unconditional
         train_idx, val_idx = patient_split(data, args.val_split)
@@ -265,6 +290,30 @@ def atomic_save(obj, path):
     tmp = path + '.tmp'
     torch.save(obj, tmp)
     os.replace(tmp, path)
+
+
+def safe_save(obj, path):
+    """Atomic save that never raises (full disk, NFS hiccup): warn and keep training."""
+    try:
+        atomic_save(obj, path)
+        return True
+    except Exception as e:
+        print(f'   ⚠️  Could not save {os.path.basename(path)}: {e}')
+        try:
+            os.remove(path + '.tmp')
+        except OSError:
+            pass
+        return False
+
+
+def prune_snapshots(out_dir, keep):
+    import glob
+    snaps = sorted(glob.glob(os.path.join(out_dir, 'dit_ecg_ema_epoch_*.pt')))
+    for old in snaps[:-keep] if keep > 0 else snaps:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
 
 
 def gate_stats(model):
@@ -345,13 +394,72 @@ def compute_loss(model, batch_tensors, fe, args, fm, ddpm, hr_loss_fn, hr_weight
 
 # ── Training ──────────────────────────────────────────────────────────────
 
+def safe_log(run, data, step):
+    """W&B logging must never kill a multi-day run (network blips, quota, ...)."""
+    if run is None:
+        return
+    try:
+        run.log(data, step=step)
+    except Exception as e:  # pragma: no cover
+        print(f'   ⚠️  W&B log failed ({e}); continuing')
+
+
+def agree_max(value, device, world):
+    """Same float on every rank (max over ranks)."""
+    if world == 1:
+        return float(value)
+    t = torch.tensor([float(value)], device=device, dtype=torch.float64)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return float(t.item())
+
+
+def probe_micro_batch(model, fe, args, fm, ddpm, hr_loss_fn, device, extra_bytes, log=print):
+    """Largest power-of-two micro batch whose measured peak memory (forward +
+    backward with every loss term) plus the not-yet-allocated optimizer / EMA /
+    DDP-bucket memory stays under 85% of the GPU."""
+    total = torch.cuda.get_device_properties(device).total_memory
+    cands, b = [], 1
+    while b <= args.max_micro_batch:
+        cands.append(b)
+        b *= 2
+    for bs in reversed(cands):
+        try:
+            model.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            c = torch.randn(bs, 1, 2500, device=device)
+            f = torch.randn(bs, 1, 2500, device=device)
+            h = 50 + 70 * torch.rand(bs, device=device)
+            loss, _ = compute_loss(model, (c, f, h), fe, args, fm, ddpm, hr_loss_fn, 0.5, 0.0, train=True)
+            loss.backward()
+            torch.cuda.synchronize(device)
+            peak = torch.cuda.max_memory_allocated(device)
+            ok = peak + extra_bytes < 0.85 * total
+            log(f'   🔎 micro batch {bs:4d}: peak {peak / 1e9:6.1f} GB + overhead {extra_bytes / 1e9:.1f} GB '
+                f'/ {total / 1e9:.0f} GB -> {"fits" if ok else "too big"}')
+            del c, f, h, loss
+            if ok:
+                model.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                return bs
+        except torch.cuda.OutOfMemoryError:
+            log(f'   🔎 micro batch {bs:4d}: OOM')
+        model.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+    raise RuntimeError('Even micro batch 1 does not fit in GPU memory')
+
+
 def setup_distributed():
     """Initialise DDP when launched by torchrun. Returns (rank, world_size, local_rank)."""
     if 'RANK' in os.environ and int(os.environ.get('WORLD_SIZE', '1')) > 1:
         local_rank = int(os.environ['LOCAL_RANK'])
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend='nccl' if torch.cuda.is_available() else 'gloo')
+        from datetime import timedelta
+        # A hung collective becomes an error after 30 min (the supervisor then restarts
+        # from the last checkpoint) instead of blocking for days.
+        dist.init_process_group(backend='nccl' if torch.cuda.is_available() else 'gloo',
+                                timeout=timedelta(minutes=30))
         return dist.get_rank(), dist.get_world_size(), local_rank
     return 0, 1, 0
 
@@ -445,6 +553,23 @@ def train(args):
     ddpm = None if use_fm else CosineNoiseScheduler(num_train_timesteps=1000)
     print(f'   Mode: {"rectified flow / CFM, t~" + args.t_sampling if use_fm else "DDPM (legacy)"}')
 
+    hr_loss_fn = DifferentiableHRLoss(fs=500.0, t_gate=args.hr_t_gate).to(device)
+
+    # ── Micro batch: measured, not guessed ──
+    if args.auto_batch and device.type == 'cuda':
+        n_bytes = sum(p_.numel() * p_.element_size() for p_ in model.parameters())
+        extra = n_bytes * (2 + 1 + (1 if world > 1 else 0))  # AdamW m+v, EMA shadow, DDP buckets
+        bs = probe_micro_batch(model, fe, args, fm, ddpm, hr_loss_fn, device, extra)
+        bs = int(-agree_max(-bs, device, world))  # min over ranks
+        args.batch_size = bs
+        print(f'   ✅ Auto micro batch: {bs} per GPU')
+    if args.target_global_batch:
+        args.accum_steps = max(1, round(args.target_global_batch / (args.batch_size * world)))
+    if args.val_samples:
+        args.val_max_batches = max(1, math.ceil(args.val_samples / (args.batch_size * world)))
+    print(f'   Effective batch: {args.batch_size} x {args.accum_steps} accum x {world} GPU = '
+          f'{args.batch_size * args.accum_steps * world}')
+
     ema = EMAModel(model, decay=args.ema_decay, use_warmup=True)
     # `model` stays the raw module (EMA, checkpoints, validation);
     # `fwd_model` is what the training forward/backward goes through.
@@ -475,8 +600,6 @@ def train(args):
     val_loader = torch.utils.data.DataLoader(val_shard, batch_size=args.batch_size, shuffle=False,
                                              drop_last=False, **loader_kw)
 
-    hr_loss_fn = DifferentiableHRLoss(fs=500.0, t_gate=args.hr_t_gate).to(device)
-
     # ── Optimiser ──
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.999),
                                   eps=1e-8, weight_decay=0.01)
@@ -485,7 +608,8 @@ def train(args):
         batches_per_epoch = min(batches_per_epoch, args.max_steps_per_epoch)
     steps_per_epoch = max(1, batches_per_epoch // args.accum_steps)
     total_steps = args.epochs * steps_per_epoch
-    lr_scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, total_steps)
+    sched_ref = {'total': total_steps}
+    lr_scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, sched_ref)
     print(f'   Batch {args.batch_size} x accum {args.accum_steps} x {world} GPU = '
           f'{args.batch_size * args.accum_steps * world} | '
           f'{steps_per_epoch} opt steps/epoch | {total_steps:,} total')
@@ -540,10 +664,19 @@ def train(args):
         with open(os.path.join(args.output_dir, 'train_config.json'), 'w') as f:
             json.dump(config, f, indent=2)
 
+    if start_epoch >= args.epochs:
+        print(f'   Already trained {start_epoch} epochs (>= {args.epochs}); nothing to do.')
     print(f'\n🚀 Training epochs {start_epoch + 1}..{args.epochs}')
     print('=' * 70)
 
-    for epoch in range(start_epoch, args.epochs):
+    oom_marker = os.path.join(args.output_dir, '.oom')
+    if main and os.path.exists(oom_marker):
+        os.remove(oom_marker)
+    nonfinite = 0
+    epoch_wall = None
+    epoch = start_epoch
+    while epoch < args.epochs:
+        wall0 = time.time()
         model.train()
         t0 = time.time()
         optimizer.zero_grad(set_to_none=True)
@@ -571,10 +704,16 @@ def train(args):
             sync_now = (b_idx + 1) % args.accum_steps == 0
             ctx_mgr = fwd_model.no_sync() if (world > 1 and not sync_now and hasattr(fwd_model, 'no_sync')) \
                 else _nullctx()
-            with ctx_mgr:
-                loss, ld = compute_loss(fwd_model, (context, future, hr), fe, args, fm, ddpm,
-                                        hr_loss_fn, hr_w, dtw_w, train=True)
-                (loss / args.accum_steps).backward()
+            try:
+                with ctx_mgr:
+                    loss, ld = compute_loss(fwd_model, (context, future, hr), fe, args, fm, ddpm,
+                                            hr_loss_fn, hr_w, dtw_w, train=True)
+                    (loss / args.accum_steps).backward()
+            except torch.cuda.OutOfMemoryError:
+                # Tell the supervisor to restart with a smaller micro batch (same global batch).
+                with open(oom_marker, 'w') as fh:
+                    fh.write(str(args.batch_size))
+                raise
 
             loss_sum += loss.detach()
             for k, v in ld.items():
@@ -584,12 +723,24 @@ def train(args):
 
             if sync_now:
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                # grad_norm is computed from all-reduced grads -> identical on every rank
+                if not torch.isfinite(grad_norm):
+                    optimizer.zero_grad(set_to_none=True)
+                    nonfinite += 1
+                    print(f'   ⚠️  non-finite gradient — step skipped ({nonfinite} so far)')
+                    if nonfinite > args.max_nonfinite_steps:
+                        raise RuntimeError('Too many non-finite steps; restart from the last checkpoint')
+                    continue
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 ema.update(model, step=global_step)
                 global_step += 1
 
+                if global_step % 100 == 0:  # heartbeat for the supervisor's hang watchdog
+                    rate = (b_idx + 1) * args.batch_size * world / max(time.time() - t0, 1e-6)
+                    print(f'   step {global_step} | epoch {epoch + 1} batch {b_idx + 1}/{batches_per_epoch} | '
+                          f'loss {loss.item():.4f} | {rate:,.0f} samples/s', flush=True)
                 if global_step % 50 == 0:
                     log = {'loss_step': loss.item(), 'lr': optimizer.param_groups[0]['lr'],
                            'grad_norm': float(grad_norm), 'step': global_step}
@@ -597,8 +748,7 @@ def train(args):
                     if tb:
                         for k, v in log.items():
                             tb.add_scalar(f'train/{k}', v, global_step)
-                    if wandb_run:
-                        wandb_run.log(log, step=global_step)
+                    safe_log(wandb_run, log, global_step)
 
         # ── Epoch stats (single sync point) ──
         if world > 1:
@@ -645,8 +795,7 @@ def train(args):
         if tb:
             for k, v in epoch_log.items():
                 tb.add_scalar(f'epoch/{k}', v, epoch + 1)
-        if wandb_run:
-            wandb_run.log(epoch_log, step=global_step)
+        safe_log(wandb_run, epoch_log, global_step)
 
         if epoch == start_epoch + 4 and g_max < 1e-6:
             print('   ⚠️  Identity cross-attention gates are still ~0 — identity pathway is not learning!')
@@ -660,27 +809,55 @@ def train(args):
             patience_counter += 1
 
         # ── Checkpoints ──
-        state = full_state(epoch + 1) if main else None
         if main:
-            atomic_save(state, last_path)
-        if main and improved:
-            atomic_save({k: state[k] for k in ('epoch', 'global_step', 'model', 'ema', 'best_val_loss',
-                                                 'args', 'use_flow_matching', 'split')},
-                        os.path.join(args.output_dir, 'dit_ecg_best.pt'))
-            print(f'   🏆 New best Val(EMA) {best_val:.5f}')
-        if main and (epoch + 1) % args.save_every == 0:
-            atomic_save(state, os.path.join(args.output_dir, f'dit_ecg_epoch_{epoch + 1:03d}.pt'))
+            state = full_state(epoch + 1)
+            safe_save(state, last_path)
+            if improved:
+                safe_save({k: state[k] for k in ('epoch', 'global_step', 'model', 'ema', 'best_val_loss',
+                                                   'args', 'use_flow_matching', 'split')},
+                          os.path.join(args.output_dir, 'dit_ecg_best.pt'))
+                print(f'   🏆 New best Val(EMA) {best_val:.5f}')
+            if (epoch + 1) % args.save_every == 0:
+                # Periodic snapshots: EMA weights only (a full XL state is ~14 GB), keep the newest K
+                ema.apply_to(model)
+                safe_save({'epoch': epoch + 1, 'model': model.state_dict(), 'args': vars(args),
+                           'use_flow_matching': use_fm},
+                          os.path.join(args.output_dir, f'dit_ecg_ema_epoch_{epoch + 1:04d}.pt'))
+                ema.restore(model)
+                prune_snapshots(args.output_dir, args.keep_checkpoints)
+            del state
         if world > 1:
             dist.barrier()
+        epoch += 1
         if not improved and patience_counter >= args.patience:
             print(f'\n⏹️  Early stopping: no improvement for {args.patience} epochs (best {best_val:.5f})')
             break
 
-    # ── Final EMA export ──
+        # ── Wall-clock deadline: fit the remaining epochs (identical decision on all ranks) ──
+        if args.deadline:
+            this_wall = agree_max(time.time() - wall0, device, world)
+            epoch_wall = this_wall if epoch_wall is None else max(0.7 * epoch_wall + 0.3 * this_wall, this_wall * 0.9)
+            remaining = agree_max(args.deadline - time.time(), device, world) - 600  # 10 min safety
+            fit = epoch + int(max(0.0, remaining) // (1.05 * epoch_wall))
+            if fit < args.epochs:
+                if fit <= epoch:
+                    print(f'\n⏰ Deadline reached — stopping after epoch {epoch} (best {best_val:.5f})')
+                    break
+                print(f'   ⏰ Deadline: epoch takes {epoch_wall / 60:.1f} min -> training for {fit} epochs '
+                      f'(was {args.epochs}); cosine LR re-fitted')
+                args.epochs = fit
+                sched_ref['total'] = args.epochs * steps_per_epoch
+                safe_log(wandb_run, {'planned_epochs': args.epochs}, global_step)
+
+    # ── Final EMA export + DONE marker (the supervisor checks it) ──
     if main:
         ema.apply_to(model)
-        torch.save(model.state_dict(), os.path.join(args.output_dir, 'dit_ecg_ema_final.pt'))
+        safe_save(model.state_dict(), os.path.join(args.output_dir, 'dit_ecg_ema_final.pt'))
         ema.restore(model)
+        with open(os.path.join(args.output_dir, 'DONE.json'), 'w') as fh:
+            json.dump({'epochs_trained': epoch, 'global_step': global_step, 'best_val_loss': best_val,
+                       'micro_batch': args.batch_size, 'accum_steps': args.accum_steps, 'world_size': world,
+                       'n_params': n_params, 'finished': time.strftime('%Y-%m-%d %H:%M:%S')}, fh, indent=2)
     print('=' * 70)
     print(f'✅ Done. Best Val(EMA): {best_val:.5f}. EMA weights → {args.output_dir}/dit_ecg_ema_final.pt')
     if tb:

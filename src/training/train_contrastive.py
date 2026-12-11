@@ -134,7 +134,11 @@ def train_contrastive(args):
         except Exception as e:
             print(f'   W&B disabled: {e}')
 
+    epoch_wall = None
     for epoch in range(args.epochs):
+        if args.deadline and epoch_wall and time.time() + 1.1 * epoch_wall > args.deadline:
+            print(f'⏰ Deadline: stopping after {epoch} epochs')
+            break
         model.train()
         t0 = time.time()
         perm = torch.randperm(len(train_idx))
@@ -170,11 +174,18 @@ def train_contrastive(args):
                 torch.save(model.encoder.state_dict(), save_path)
         print(msg)
         if wb:
-            wb.log(log, step=epoch + 1)
+            try:
+                wb.log(log, step=epoch + 1)
+            except Exception as e:
+                print(f'   W&B log failed ({e}); continuing')
+        epoch_wall = time.time() - t0
 
     if wb:
-        wb.summary['best_heldout_reid_top1'] = max(best_reid, 0)
-        wb.finish()
+        try:
+            wb.summary['best_heldout_reid_top1'] = max(best_reid, 0)
+            wb.finish()
+        except Exception:
+            pass
     if best_reid < 0:
         torch.save(model.encoder.state_dict(), save_path)
     print(f'\n✅ Encoder saved: {save_path} (best held-out Re-ID {max(best_reid, 0) * 100:.1f}%)')
@@ -193,6 +204,7 @@ def parse_args(argv=None):
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--no_wandb', action='store_true')
     p.add_argument('--wandb_run', type=str, default=None)
+    p.add_argument('--deadline', type=float, default=0.0, help='Unix time to stop by (0 = none)')
     return p.parse_args(argv)
 
 

@@ -190,7 +190,11 @@ def download_chapman(keep_zip=False):
 
 def download_mimic(keep_zip=False):
     print("=" * 60 + "\n📥 MIMIC-IV-ECG 1.0 (~34 GB zip, ~90 GB extracted)\n" + "=" * 60)
-    keep = lambda rel: rel.startswith('files/') or rel == 'record_list.csv'
+    done = os.path.join(DATA_DIR, 'mimic_iv_ecg_processed.npz')
+    if os.path.exists(done) and not _needs_processing(done):
+        print("   ✅ Processed file already present — raw download not needed.")
+        return True
+    keep =lambda rel: rel.startswith('files/') or rel == 'record_list.csv'
     ok = _fetch('mimic', MIMIC_DIR, keep=keep, keep_zip=keep_zip)
     return ok and os.path.exists(os.path.join(MIMIC_DIR, 'record_list.csv'))
 
@@ -426,6 +430,15 @@ def process_mimic(max_records=0):
     if not ctx:
         return False
     _save(output_file, ctx, fut, pids, 'II')
+    if os.environ.get('CLEAN_RAW') == '1':
+        # ~90 GB of raw WFDB files are no longer needed once the .npz exists.
+        # Removing the marker makes a later reprocess re-download them.
+        print("   🧹 CLEAN_RAW=1: deleting extracted MIMIC raw files")
+        shutil.rmtree(os.path.join(MIMIC_DIR, 'files'), ignore_errors=True)
+        try:
+            os.remove(os.path.join(MIMIC_DIR, '.extracted_ok'))
+        except OSError:
+            pass
     return True
 
 

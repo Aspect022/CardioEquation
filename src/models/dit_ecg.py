@@ -18,7 +18,7 @@ Previous (Run 5):
 Run 6:
   x → AdaLN(t+hr) → SelfAttn → CrossAttn(id_tokens) → FFN → x'
 
-Architecture: DiT-ECG-B (~100M params)
+Architecture: DiT-ECG-B (~325M params)
 - 24 Transformer blocks
 - d_model = 768
 - 12 attention heads
@@ -508,22 +508,22 @@ def load_dit_weights(model, path, prefer_ema=True, map_location='cpu'):
 # ─── Factory functions ───────────────────────────────────────────────────────
 
 def dit_ecg_s(cond_dim=512, **kwargs):
-    """DiT-ECG-S: ~30M params — for quick experiments."""
+    """DiT-ECG-S: ~43M params (12 blocks, d=384) — quick experiments."""
     return DiTECG(depth=12, dim=384, heads=6, cond_dim=cond_dim, **kwargs)
 
 
 def dit_ecg_b(cond_dim=512, **kwargs):
-    """DiT-ECG-B: ~100M params — Run 6 baseline with cross-attention."""
+    """DiT-ECG-B: ~325M params (24 blocks, d=768; self-attn + identity cross-attn + adaLN)."""
     return DiTECG(depth=24, dim=768, heads=12, cond_dim=cond_dim, **kwargs)
 
 
 def dit_ecg_l(cond_dim=512, **kwargs):
-    """DiT-ECG-L: ~460M params — large scale."""
+    """DiT-ECG-L: ~576M params (24 blocks, d=1024)."""
     return DiTECG(depth=24, dim=1024, heads=16, cond_dim=cond_dim, **kwargs)
 
 
 def dit_ecg_xl(cond_dim=512, **kwargs):
-    """DiT-ECG-XL: ~700M params (DiT-XL shape: 28 blocks, d=1152, 16 heads)."""
+    """DiT-ECG-XL: ~845M params (DiT-XL shape: 28 blocks, d=1152, 16 heads)."""
     return DiTECG(depth=28, dim=1152, heads=16, cond_dim=cond_dim, **kwargs)
 
 

@@ -81,3 +81,6 @@ data/mimic_iv_ecg_processed.npz
 data/chapman_processed.npz
 *.tmp.npz
 !.env.example
+
+# Campaign checkpoints (large)
+runs/

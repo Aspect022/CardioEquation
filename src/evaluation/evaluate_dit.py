@@ -79,14 +79,25 @@ def reid_top1_top5(query, gallery):
 @torch.no_grad()
 def generate(model, fm, identity, hr, args, device):
     out = []
-    for s in range(0, len(identity), args.batch_size):
-        idn = identity[s:s + args.batch_size]
-        h = hr[s:s + args.batch_size]
-        sampler = fm.midpoint_sample if args.sampler == 'midpoint' else fm.euler_sample
-        g = sampler(model, (len(idn), 1, 2500), idn, hr_bpm=h, num_steps=args.fm_steps,
-                    guidance_scale=args.guidance, device=device)
+    bs = args.batch_size
+    sampler = fm.midpoint_sample if args.sampler == 'midpoint' else fm.euler_sample
+    s = 0
+    while s < len(identity):
+        idn = identity[s:s + bs]
+        h = hr[s:s + bs]
+        try:
+            g = sampler(model, (len(idn), 1, 2500), idn, hr_bpm=h, num_steps=args.fm_steps,
+                        guidance_scale=args.guidance, device=device)
+        except torch.cuda.OutOfMemoryError:
+            if bs == 1:
+                raise
+            bs = max(1, bs // 2)
+            torch.cuda.empty_cache()
+            print(f'\n   OOM while sampling - batch size -> {bs}')
+            continue
         out.append(g.squeeze(1).float().cpu().numpy())
-        print(f'   generated {min(s + args.batch_size, len(identity))}/{len(identity)}', end='\r')
+        s += len(idn)
+        print(f'   generated {s}/{len(identity)}', end='\r')
     print()
     g = np.concatenate(out)
     return ((g - g.mean(1, keepdims=True)) / (g.std(1, keepdims=True) + 1e-6)).astype(np.float32)
