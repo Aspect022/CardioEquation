@@ -75,17 +75,21 @@ class BatchECGAugmenter:
 
 
 @torch.no_grad()
-def heldout_reid(encoder, context, future, device, n=1000, seed=0):
-    """Top-1 Re-ID: embed context and future of n held-out recordings and
-    check that each future's nearest context is its own."""
+def heldout_reid(encoder, context, future, groups, device, n=1000, seed=0):
+    """Patient-level top-1 Re-ID on held-out patients: ONE recording per patient
+    (so chance = 1/n), each future segment must retrieve its own patient's
+    context segment."""
     rng = np.random.default_rng(seed)
-    idx = rng.choice(len(context), size=min(n, len(context)), replace=False)
+    order = rng.permutation(len(context))
+    _, first = np.unique(groups[order], return_index=True)
+    idx = order[first]
+    idx = rng.permutation(idx)[:n]
     encoder.eval()
-    zc = torch.cat([encoder(torch.from_numpy(context[idx[i:i + 256]]).unsqueeze(1).to(device))
-                    for i in range(0, len(idx), 256)])
-    zf = torch.cat([encoder(torch.from_numpy(future[idx[i:i + 256]]).unsqueeze(1).to(device))
-                    for i in range(0, len(idx), 256)])
-    sim = F.normalize(zf, dim=-1) @ F.normalize(zc, dim=-1).T
+
+    def emb(x):
+        return torch.cat([encoder(torch.from_numpy(x[idx[i:i + 256]]).unsqueeze(1).float().to(device))
+                          for i in range(0, len(idx), 256)])
+    sim = F.normalize(emb(future), dim=-1) @ F.normalize(emb(context), dim=-1).T
     top1 = (sim.argmax(dim=1) == torch.arange(len(idx), device=device)).float().mean().item()
     return top1, len(idx)
 
@@ -119,6 +123,17 @@ def train_contrastive(args):
     save_path = os.path.join(args.output_dir, 'feature_extractor_contrastive.pt')
     best_reid = -1.0
 
+    wb = None
+    if not args.no_wandb:
+        try:
+            import wandb
+            wb = wandb.init(project=os.environ.get('WANDB_PROJECT', 'CardioEquation'),
+                            entity=os.environ.get('WANDB_ENTITY') or None,
+                            group=os.environ.get('WANDB_RUN_GROUP'), job_type='contrastive',
+                            name=args.wandb_run or 'contrastive-encoder', config=vars(args))
+        except Exception as e:
+            print(f'   W&B disabled: {e}')
+
     for epoch in range(args.epochs):
         model.train()
         t0 = time.time()
@@ -126,8 +141,8 @@ def train_contrastive(args):
         total, n = 0.0, 0
         for s in range(0, steps_per_epoch * args.batch_size, args.batch_size):
             b = perm[s:s + args.batch_size]
-            c = tr_ctx[b].to(device, non_blocking=True)
-            f = tr_fut[b].to(device, non_blocking=True)
+            c = tr_ctx[b].to(device, non_blocking=True).float()   # fp16 storage -> fp32
+            f = tr_fut[b].to(device, non_blocking=True).float()
             pid = tr_pid[b].to(device)
             z = model(torch.cat([aug(c), aug(f)], dim=0), return_projection=True)
             loss = supcon_loss(z, torch.cat([pid, pid]), temperature=args.temperature)
@@ -136,13 +151,16 @@ def train_contrastive(args):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             sched.step()
-            total += loss.item()
+            total += loss.detach()
             n += 1
 
-        msg = f'Epoch {epoch + 1:03d}/{args.epochs} | SupCon {total / max(n, 1):.4f} | {time.time() - t0:.0f}s'
+        ep_loss = float(total) / max(n, 1)
+        msg = f'Epoch {epoch + 1:03d}/{args.epochs} | SupCon {ep_loss:.4f} | {time.time() - t0:.0f}s'
+        log = {'contrastive/supcon': ep_loss, 'contrastive/lr': sched.get_last_lr()[0], 'epoch': epoch + 1}
         if (epoch + 1) % args.eval_every == 0 or epoch + 1 == args.epochs:
             if len(val_idx) > 1:
-                reid, n_eval = heldout_reid(model.encoder, ctx[val_idx], fut[val_idx], device)
+                reid, n_eval = heldout_reid(model.encoder, ctx[val_idx], fut[val_idx], groups[val_idx], device)
+                log.update({'contrastive/heldout_reid_top1': reid, 'contrastive/reid_chance': 1 / n_eval})
                 msg += f' | held-out Re-ID top-1 {reid * 100:.1f}% (n={n_eval}, chance {100 / n_eval:.2f}%)'
                 if reid > best_reid:
                     best_reid = reid
@@ -151,7 +169,12 @@ def train_contrastive(args):
             else:
                 torch.save(model.encoder.state_dict(), save_path)
         print(msg)
+        if wb:
+            wb.log(log, step=epoch + 1)
 
+    if wb:
+        wb.summary['best_heldout_reid_top1'] = max(best_reid, 0)
+        wb.finish()
     if best_reid < 0:
         torch.save(model.encoder.state_dict(), save_path)
     print(f'\n✅ Encoder saved: {save_path} (best held-out Re-ID {max(best_reid, 0) * 100:.1f}%)')
@@ -168,6 +191,8 @@ def parse_args(argv=None):
     p.add_argument('--eval_every', type=int, default=10)
     p.add_argument('--output_dir', type=str, default='checkpoints')
     p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--no_wandb', action='store_true')
+    p.add_argument('--wandb_run', type=str, default=None)
     return p.parse_args(argv)
 
 

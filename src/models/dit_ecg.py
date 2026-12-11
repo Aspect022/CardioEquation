@@ -86,9 +86,10 @@ class HREmbedding(nn.Module):
         args = (hr_norm * self.scale)[:, None] * self.freqs[None]  # (B, dim/2)
         emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)  # (B, dim)
         out = self.mlp(emb)  # (B, hidden_dim)
-        if is_null.any():
-            out = torch.where(is_null[:, None], self.null_emb.to(out.dtype).expand_as(out), out)
-        return out
+        # Unconditional (no `if is_null.any()`): keeps null_emb in the autograd
+        # graph every step (DDP requires every parameter to get a gradient) and
+        # avoids a GPU->CPU sync.
+        return torch.where(is_null[:, None], self.null_emb.to(out.dtype).expand_as(out), out)
 
 
 class ConditioningProjector(nn.Module):
@@ -517,8 +518,23 @@ def dit_ecg_b(cond_dim=512, **kwargs):
 
 
 def dit_ecg_l(cond_dim=512, **kwargs):
-    """DiT-ECG-L: ~400M params — large scale."""
+    """DiT-ECG-L: ~460M params — large scale."""
     return DiTECG(depth=24, dim=1024, heads=16, cond_dim=cond_dim, **kwargs)
+
+
+def dit_ecg_xl(cond_dim=512, **kwargs):
+    """DiT-ECG-XL: ~700M params (DiT-XL shape: 28 blocks, d=1152, 16 heads)."""
+    return DiTECG(depth=28, dim=1152, heads=16, cond_dim=cond_dim, **kwargs)
+
+
+MODEL_SIZES = {'S': dit_ecg_s, 'B': dit_ecg_b, 'L': dit_ecg_l, 'XL': dit_ecg_xl}
+
+
+def build_dit(size='B', patch_size=10, **kwargs):
+    """Single constructor used by training, evaluation and inference."""
+    if size not in MODEL_SIZES:
+        raise ValueError(f'model_size must be one of {list(MODEL_SIZES)}, got {size!r}')
+    return MODEL_SIZES[size](patch_size=patch_size, **kwargs)
 
 
 if __name__ == "__main__":

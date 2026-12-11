@@ -9,9 +9,9 @@ evaluate_dit.py, so all three agree on:
   * the train / val split (deterministic, PATIENT-DISJOINT, hash-based —
     no split file needs to be shipped between machines).
 
-Expected file format (format_version 2, written by download_all_datasets.py):
-    context      (N, 2500) float32   first 5 s of a recording
-    future       (N, 2500) float32   the following 5 s of the same recording
+Expected file format (format_version 3, written by download_all_datasets.py):
+    context      (N, 2500) float16   first 5 s of a recording
+    future       (N, 2500) float16   the following 5 s of the same recording
     patient_ids  (N,)      int       patient (PTB-XL/Chapman) or record (MIT-BIH)
     hr_future    (N,)      float32   HR of `future` (written by precompute_hr.py)
     hr_context   (N,)      float32   HR of `context`
@@ -31,11 +31,18 @@ SOURCES = [
     ('mitbih', 'data/mitbih_forecasting.npz'),
     ('ptbxl', 'data/ptbxl_processed.npz'),
     ('chapman', 'data/chapman_processed.npz'),
+    ('mimic', 'data/mimic_iv_ecg_processed.npz'),
 ]
+
+# Signals are held in memory as float16 (z-scored, so |x| < 25 and the
+# relative error ~5e-4 is far below the ECG noise floor). With MIMIC-IV-ECG
+# the full set is ~900k pairs: 9 GB in fp16 vs 18 GB in fp32 — per process.
+# Cast to float32 on the GPU (`.float()`) before use.
+STORAGE_DTYPE = np.float16
 
 
 def _fix_shape(x):
-    """(N, T) / (N, 1, T) / (N, T, 1) -> (N, SIGNAL_LEN) float32."""
+    """(N, T) / (N, 1, T) / (N, T, 1) -> (N, SIGNAL_LEN) (dtype preserved)."""
     x = np.asarray(x)
     if x.ndim == 3:
         x = x[:, 0, :] if x.shape[1] == 1 else x[:, :, 0]
@@ -43,14 +50,19 @@ def _fix_shape(x):
         x = x[:, :SIGNAL_LEN]
     elif x.shape[1] < SIGNAL_LEN:
         x = np.pad(x, ((0, 0), (0, SIGNAL_LEN - x.shape[1])))
-    return x.astype(np.float32)
+    return x
 
 
-def zscore(x):
-    """Per-segment z-normalisation (all sources treated identically)."""
-    mu = x.mean(axis=-1, keepdims=True)
-    sd = x.std(axis=-1, keepdims=True)
-    return ((x - mu) / (sd + 1e-6)).astype(np.float32)
+def zscore(x, out_dtype=STORAGE_DTYPE, chunk=65536):
+    """Per-segment z-normalisation (all sources treated identically).
+    Computed in float32 in chunks, stored as out_dtype (bounded peak memory)."""
+    out = np.empty(x.shape, dtype=out_dtype)
+    for i in range(0, len(x), chunk):
+        c = x[i:i + chunk].astype(np.float32)
+        mu = c.mean(axis=-1, keepdims=True)
+        sd = c.std(axis=-1, keepdims=True)
+        out[i:i + chunk] = (c - mu) / (sd + 1e-6)
+    return out
 
 
 def _is_val_group(source, gid, val_frac):
@@ -114,8 +126,13 @@ def load_source(name, path, verbose=True):
         if verbose:
             print(f'   ⚠️  {name}: no HR labels. Run: python src/data/precompute_hr.py')
 
+    # Format v3 is already z-scored float16 at processing time: use it as-is
+    # (re-normalising would double peak RAM in every DDP process).
+    v3 = 'format_version' in keys and int(d['format_version']) >= 3 and context.dtype == STORAGE_DTYPE
+    if not v3:
+        context, future = zscore(context), zscore(future)
     return dict(
-        context=zscore(context), future=zscore(future), hr=hr, groups=groups,
+        context=context, future=future, hr=hr, groups=groups,
         self_recon=self_recon, hr_is_future=hr_is_future, n=N,
     )
 
@@ -154,7 +171,9 @@ def load_all(sources=SOURCES, verbose=True, include=None):
                   f'{"  [self-recon]" if s["self_recon"] else ""}')
     if not names:
         raise FileNotFoundError('No dataset files found (run from the project root).')
-    res = {k: np.concatenate(v) for k, v in out.items()}
+    res = {}
+    for k in list(out):  # concatenate one key at a time, freeing the parts (bounded peak RAM)
+        res[k] = np.concatenate(out.pop(k))
     res['source_names'] = names
     if verbose:
         print(f'   = Total: {len(res["context"]):,} segments, {len(np.unique(res["groups"])):,} groups')
@@ -169,13 +188,10 @@ def patient_split(data, val_frac=0.1):
     names = data['source_names']
     src = data['source']
     lg = data['local_groups']
-    cache = {}
-    is_val = np.zeros(len(src), dtype=bool)
-    for i in range(len(src)):
-        key = (int(src[i]), int(lg[i]))
-        if key not in cache:
-            cache[key] = _is_val_group(names[key[0]], key[1], val_frac)
-        is_val[i] = cache[key]
+    keys = np.stack([src.astype(np.int64), lg.astype(np.int64)], axis=1)
+    uniq, inv = np.unique(keys, axis=0, return_inverse=True)
+    val_u = np.array([_is_val_group(names[int(s)], int(g), val_frac) for s, g in uniq], dtype=bool)
+    is_val = val_u[inv.reshape(-1)]
     return np.where(~is_val)[0], np.where(is_val)[0]
 
 

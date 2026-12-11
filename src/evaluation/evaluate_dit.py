@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 from src.data.ecg_sources import load_all, patient_split
 from src.data.precompute_hr import GPUBatchedHRExtractor
 from src.evaluation.eval_metrics import compute_ffd, compute_mmd, compute_morphological_metrics
-from src.models.dit_ecg import dit_ecg_s, dit_ecg_b, load_dit_weights
+from src.models.dit_ecg import build_dit, load_dit_weights, MODEL_SIZES
 from src.models.feature_extractor_pt import FeatureExtractorPT
 from src.training.flow_matching import FlowMatchingScheduler
 
@@ -57,7 +57,8 @@ def pick_heldout(n, val_split, seed):
     rng.shuffle(chosen)
     chosen = chosen[:n]
     idx = val_idx[chosen]
-    return (data['context'][idx], data['future'][idx], data['hr'][idx], data['groups'][idx],
+    return (data['context'][idx].astype(np.float32), data['future'][idx].astype(np.float32),
+            data['hr'][idx], data['groups'][idx],
             [data['source_names'][s] for s in data['source'][idx]])
 
 
@@ -101,7 +102,9 @@ def main():
     ap.add_argument('--sampler', choices=['euler', 'midpoint'], default='euler')
     ap.add_argument('--guidance', type=float, default=2.0)
     ap.add_argument('--batch_size', type=int, default=64)
-    ap.add_argument('--model_size', choices=['auto', 'S', 'B'], default='auto')
+    ap.add_argument('--model_size', choices=['auto'] + list(MODEL_SIZES), default='auto')
+    ap.add_argument('--patch_size', type=int, default=0, help='0 = value stored in the checkpoint')
+    ap.add_argument('--no_wandb', action='store_true')
     ap.add_argument('--val_split', type=float, default=None, help='Default: value stored in the checkpoint')
     ap.add_argument('--no_ema', action='store_true', help='Evaluate raw training weights instead of EMA')
     ap.add_argument('--seed', type=int, default=42)
@@ -117,10 +120,11 @@ def main():
     if isinstance(meta, dict) and not meta.get('use_flow_matching', True):
         raise SystemExit('This evaluator supports flow-matching checkpoints only.')
     size = args.model_size if args.model_size != 'auto' else ck_args.get('model_size', 'B')
+    patch = args.patch_size or ck_args.get('patch_size', 10)
     val_split = args.val_split if args.val_split is not None else ck_args.get('val_split', 0.1)
     del meta
 
-    model = (dit_ecg_s() if size == 'S' else dit_ecg_b())
+    model = build_dit(size, patch_size=patch)
     loaded = load_dit_weights(model, args.checkpoint, prefer_ema=not args.no_ema)
     model = model.to(device).eval()
     print(f'🔧 DiT-ECG-{size}: {loaded} from {args.checkpoint}')
@@ -207,6 +211,22 @@ def main():
     out = os.path.join(args.output_dir, 'clinical_results.json')
     with open(out, 'w') as f:
         json.dump(to_json(res), f, indent=2)
+
+    # ── W&B (same project/group as training; skipped without credentials) ──
+    if not args.no_wandb:
+        try:
+            import wandb
+            run = wandb.init(project=os.environ.get('WANDB_PROJECT', ck_args.get('wandb_project', 'CardioEquation')),
+                             entity=os.environ.get('WANDB_ENTITY') or None,
+                             group=os.environ.get('WANDB_RUN_GROUP'), job_type='eval',
+                             name=f"eval-{os.path.basename(os.path.dirname(os.path.abspath(args.checkpoint)))}",
+                             config=dict(vars(args), model_size=size, patch_size=patch))
+            flat = {k: v for k, v in to_json(res).items() if isinstance(v, (int, float))}
+            run.summary.update(flat)
+            run.log({f'eval/{k}': v for k, v in flat.items()})
+            run.finish()
+        except Exception as e:
+            print(f'   W&B logging skipped: {e}')
     print(f'\n💾 {out}')
 
 

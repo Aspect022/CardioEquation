@@ -19,8 +19,18 @@ Fixes vs the Run 6 draft (see docs/final_run_changes.md for details):
     written every epoch so a crash loses at most one epoch.
   * Logit-normal timestep sampling (SD3); per-sample loss weighting; fp32 losses.
   * No per-micro-batch .item() GPU syncs.
+  * Multi-GPU: launch with `torchrun --nproc_per_node=N` (DDP). Each rank
+    draws its own HR-balanced sample stream; validation is sharded and
+    all-reduced, so every rank takes identical early-stopping decisions.
+  * Model sizes S/B/L/XL and --patch_size (5 = 500 tokens, finer QRS detail).
+  * W&B run id is stored in <output_dir>, so a resumed run continues the
+    same W&B run instead of starting a new one.
 
 Legacy DDPM mode is still available via --no_flow_matching.
+
+Examples:
+    python src/training/train_dit.py --dataset all                   # 1 GPU
+    torchrun --nproc_per_node=8 src/training/train_dit.py --dataset all --model_size L --patch_size 5
 """
 
 import argparse
@@ -33,10 +43,12 @@ import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
-from src.models.dit_ecg import dit_ecg_s, dit_ecg_b
+from src.models.dit_ecg import build_dit, MODEL_SIZES
 from src.models.feature_extractor_pt import FeatureExtractorPT
 from src.training.ema import EMAModel
 from src.training.noise_scheduler import CosineNoiseScheduler
@@ -59,7 +71,8 @@ def parse_args(argv=None):
     p.add_argument('--cfg_dropout', type=float, default=0.1)
     p.add_argument('--guidance_scale', type=float, default=2.0)
     p.add_argument('--grad_clip', type=float, default=1.0)
-    p.add_argument('--model_size', type=str, default='B', choices=['S', 'B'])
+    p.add_argument('--model_size', type=str, default='B', choices=list(MODEL_SIZES))
+    p.add_argument('--patch_size', type=int, default=10, help='Signal samples per token (must divide 2500)')
     # ── Data ──
     p.add_argument('--dataset', type=str, default='mitbih', choices=['mitbih', 'all', 'synthetic'],
                    help="'mitbih'/'all' = every available real source; 'synthetic' = smoke test")
@@ -94,7 +107,8 @@ def parse_args(argv=None):
     p.add_argument('--soft_dtw_warmup_epochs', type=int, default=100)
     p.add_argument('--soft_dtw_batch_prob', type=float, default=0.1)
     # ── Tracking ──
-    p.add_argument('--wandb_project', type=str, default='CardioEquation')
+    p.add_argument('--wandb_project', type=str, default=os.environ.get('WANDB_PROJECT', 'CardioEquation'))
+    p.add_argument('--wandb_entity', type=str, default=os.environ.get('WANDB_ENTITY') or None)
     p.add_argument('--wandb_run', type=str, default=None)
     p.add_argument('--no_wandb', action='store_true')
     p.add_argument('--no_tensorboard', action='store_true')
@@ -107,6 +121,7 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if args.no_bf16:
         args.use_bf16 = False
+    assert 2500 % args.patch_size == 0, '--patch_size must divide 2500'
     args.use_identity_loss = not args.no_identity_loss
     return args
 
@@ -196,6 +211,10 @@ def create_synthetic_arrays(num_samples=500, T=2500, fs=500, seed=0):
     return (np.array(ctx, np.float32), np.array(fut, np.float32), np.array(hrs, np.float32))
 
 
+def is_main():
+    return not dist.is_initialized() or dist.get_rank() == 0
+
+
 def build_datasets(args):
     if args.dataset == 'synthetic':
         print(f'📊 Synthetic dataset ({args.synthetic_samples} samples, smoke test)')
@@ -206,7 +225,7 @@ def build_datasets(args):
         split_info = {'type': 'random (synthetic)'}
     else:
         print('📊 Loading real ECG sources')
-        data = load_all()
+        data = load_all(verbose=is_main())
         ctx, fut = data['context'], data['future']
         hr = fill_missing_hr(data['hr'], default=NULL_HR)  # unknown HR -> unconditional
         train_idx, val_idx = patient_split(data, args.val_split)
@@ -228,10 +247,19 @@ def build_datasets(args):
     train_ds = torch.utils.data.Subset(full, train_idx.tolist())
     val_ds = torch.utils.data.Subset(full, val_idx.tolist())
     print(f'   Train: {len(train_ds):,} | Val: {len(val_ds):,} ({split_info["type"]})')
+    split_info['train_samples'], split_info['val_samples'] = len(train_ds), len(val_ds)
     return full, train_ds, val_ds, np.asarray(train_idx), split_info
 
 
 # ── Checkpointing ─────────────────────────────────────────────────────────
+
+class _nullctx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
 
 def atomic_save(obj, path):
     tmp = path + '.tmp'
@@ -317,33 +345,72 @@ def compute_loss(model, batch_tensors, fe, args, fm, ddpm, hr_loss_fn, hr_weight
 
 # ── Training ──────────────────────────────────────────────────────────────
 
+def setup_distributed():
+    """Initialise DDP when launched by torchrun. Returns (rank, world_size, local_rank)."""
+    if 'RANK' in os.environ and int(os.environ.get('WORLD_SIZE', '1')) > 1:
+        local_rank = int(os.environ['LOCAL_RANK'])
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend='nccl' if torch.cuda.is_available() else 'gloo')
+        return dist.get_rank(), dist.get_world_size(), local_rank
+    return 0, 1, 0
+
+
+def init_wandb(args, use_fm, extra_config):
+    """W&B on rank 0. The run id is stored in output_dir so a resumed run continues the same W&B run."""
+    if args.no_wandb:
+        return None
+    try:
+        import wandb
+    except ImportError:
+        print('   ⚠️  wandb not installed — continuing without W&B')
+        return None
+    id_file = os.path.join(args.output_dir, 'wandb_run_id.txt')
+    run_id = None
+    if args.resume != 'none' and os.path.exists(id_file):
+        run_id = open(id_file).read().strip() or None
+    try:
+        run = wandb.init(project=args.wandb_project, entity=args.wandb_entity,
+                         name=args.wandb_run or f'Final-{"CFM" if use_fm else "DDPM"}-DiT-{args.model_size}',
+                         group=os.environ.get('WANDB_RUN_GROUP'), job_type='dit',
+                         id=run_id, resume='allow' if run_id else None,
+                         config=dict(vars(args), **extra_config))
+        with open(id_file, 'w') as f:
+            f.write(run.id)
+        print(f'📊 W&B: {run.url}' + (' (resumed)' if run_id else ''))
+        return run
+    except Exception as e:
+        print(f'   ⚠️  W&B init failed: {e} — continuing without W&B')
+        return None
+
+
 def train(args):
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    random.seed(args.seed)
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    rank, world, local_rank = setup_distributed()
+    main = rank == 0
+    if not main:  # keep logs readable: only rank 0 prints
+        import builtins
+        builtins.print = lambda *a, **k: None
+    # Different stream per rank (augmentation, CFG dropout, timesteps), reproducible overall
+    torch.manual_seed(args.seed + 1000 * rank)
+    np.random.seed(args.seed + 1000 * rank)
+    random.seed(args.seed + 1000 * rank)
+    device = torch.device(f'cuda:{local_rank}' if torch.cuda.is_available() else 'cpu')
     use_fm = not args.no_flow_matching
     if device.type == 'cuda':
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        print(f'🖥️  GPU: {torch.cuda.get_device_name(0)} '
-              f'({torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB)')
+        print(f'🖥️  GPU: {torch.cuda.get_device_name(local_rank)} '
+              f'({torch.cuda.get_device_properties(local_rank).total_memory / 1e9:.1f} GB) x {world} process(es)')
     else:
         print('⚠️  No GPU detected — training will be very slow')
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # ── Tracking ──
+    # ── Tracking (rank 0 only) ──
     wandb_run, tb = None, None
-    if not args.no_wandb:
-        try:
-            import wandb
-            wandb_run = wandb.init(project=args.wandb_project,
-                                   name=args.wandb_run or f'Final-{"CFM" if use_fm else "DDPM"}-DiT-{args.model_size}',
-                                   config=vars(args))
-            print(f'📊 W&B: {wandb_run.url}')
-        except Exception as e:
-            print(f'   ⚠️  W&B init failed: {e} — continuing without W&B')
-    if not args.no_tensorboard:
+    if main:
+        wandb_run = init_wandb(args, use_fm, {'world_size': world,
+                                              'global_batch': args.batch_size * args.accum_steps * world})
+    if main and not args.no_tensorboard:
         try:
             from torch.utils.tensorboard import SummaryWriter
             tb = SummaryWriter(log_dir=os.path.join(args.output_dir, 'runs'))
@@ -351,8 +418,12 @@ def train(args):
             print(f'   ⚠️  TensorBoard init failed: {e}')
 
     # ── Models ──
-    model = (dit_ecg_s() if args.model_size == 'S' else dit_ecg_b()).to(device)
-    print(f'🏗️  DiT-ECG-{args.model_size}: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M params')
+    model = build_dit(args.model_size, patch_size=args.patch_size).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f'🏗️  DiT-ECG-{args.model_size} (patch {args.patch_size}, {2500 // args.patch_size} tokens): '
+          f'{n_params / 1e6:.1f}M params')
+    if wandb_run:
+        wandb_run.config.update({'n_params': n_params}, allow_val_change=True)
 
     fe = None
     if args.use_identity_loss:
@@ -375,7 +446,13 @@ def train(args):
     print(f'   Mode: {"rectified flow / CFM, t~" + args.t_sampling if use_fm else "DDPM (legacy)"}')
 
     ema = EMAModel(model, decay=args.ema_decay, use_warmup=True)
-    fwd_model = torch.compile(model) if args.compile else model
+    # `model` stays the raw module (EMA, checkpoints, validation);
+    # `fwd_model` is what the training forward/backward goes through.
+    fwd_model = model
+    if world > 1:
+        fwd_model = DDP(model, device_ids=[local_rank], output_device=local_rank)
+    if args.compile:
+        fwd_model = torch.compile(fwd_model)
     augmenter = None if args.no_augment else ECGDiTAugmenter(p=0.5)
 
     # ── Data ──
@@ -384,15 +461,18 @@ def train(args):
     train_hr = all_hr[train_idx]
     hr_bins = np.digitize(np.where(train_hr > 0, train_hr, 75.0), bins=[40, 55, 65, 75, 85, 100, 120, 160])
     bin_counts = np.bincount(hr_bins, minlength=9).clip(min=1)
+    # With replacement, so each rank simply draws its own 1/world share of an epoch.
     sampler = torch.utils.data.WeightedRandomSampler(
-        torch.as_tensor(1.0 / bin_counts[hr_bins], dtype=torch.double), len(hr_bins), replacement=True,
-        generator=torch.Generator().manual_seed(args.seed))
+        torch.as_tensor(1.0 / bin_counts[hr_bins], dtype=torch.double), len(hr_bins) // world,
+        replacement=True, generator=torch.Generator().manual_seed(args.seed + 1000 * rank))
     print(f'   ❤️  HR-balanced sampling (bin counts: {bin_counts.tolist()})')
     loader_kw = dict(num_workers=args.num_workers, pin_memory=device.type == 'cuda',
                      persistent_workers=args.num_workers > 0)
     train_loader = torch.utils.data.DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler,
                                                drop_last=True, **loader_kw)
-    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
+    # Validation is sharded over ranks (deterministic) and all-reduced.
+    val_shard = torch.utils.data.Subset(val_ds, list(range(rank, len(val_ds), world)))
+    val_loader = torch.utils.data.DataLoader(val_shard, batch_size=args.batch_size, shuffle=False,
                                              drop_last=False, **loader_kw)
 
     hr_loss_fn = DifferentiableHRLoss(fs=500.0, t_gate=args.hr_t_gate).to(device)
@@ -406,7 +486,8 @@ def train(args):
     steps_per_epoch = max(1, batches_per_epoch // args.accum_steps)
     total_steps = args.epochs * steps_per_epoch
     lr_scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, total_steps)
-    print(f'   Batch {args.batch_size} × accum {args.accum_steps} = {args.batch_size * args.accum_steps} | '
+    print(f'   Batch {args.batch_size} x accum {args.accum_steps} x {world} GPU = '
+          f'{args.batch_size * args.accum_steps * world} | '
           f'{steps_per_epoch} opt steps/epoch | {total_steps:,} total')
 
     # ── Resume ──
@@ -429,10 +510,12 @@ def train(args):
             for _ in range(ck.get('global_step', 0)):
                 lr_scheduler.step()
         start_epoch = ck.get('epoch', 0)
+        if world > 1:  # fresh per-rank streams after resume (RNG state is per process)
+            torch.manual_seed(args.seed + 1000 * rank + start_epoch)
         global_step = ck.get('global_step', 0)
         best_val = ck.get('best_val_loss', float('inf'))
         patience_counter = ck.get('patience_counter', 0)
-        if 'rng' in ck:
+        if 'rng' in ck and world == 1:
             torch.set_rng_state(ck['rng']['torch'])
             np.random.set_state(ck['rng']['numpy'])
             random.setstate(ck['rng']['python'])
@@ -452,9 +535,10 @@ def train(args):
                     'cuda': torch.cuda.get_rng_state_all() if device.type == 'cuda' else None},
         }
 
-    config = dict(vars(args), use_flow_matching=use_fm, run='Final', split=split_info)
-    with open(os.path.join(args.output_dir, 'train_config.json'), 'w') as f:
-        json.dump(config, f, indent=2)
+    config = dict(vars(args), use_flow_matching=use_fm, run='Final', split=split_info, world_size=world)
+    if main:
+        with open(os.path.join(args.output_dir, 'train_config.json'), 'w') as f:
+            json.dump(config, f, indent=2)
 
     print(f'\n🚀 Training epochs {start_epoch + 1}..{args.epochs}')
     print('=' * 70)
@@ -475,8 +559,8 @@ def train(args):
         for b_idx, (context, future, hr) in enumerate(train_loader):
             if args.max_steps_per_epoch and b_idx >= args.max_steps_per_epoch:
                 break
-            context = context.to(device, non_blocking=True)
-            future = future.to(device, non_blocking=True)
+            context = context.to(device, non_blocking=True).float()   # fp16 storage -> fp32
+            future = future.to(device, non_blocking=True).float()
             hr = hr.to(device, non_blocking=True)
             if augmenter is not None:
                 future, hr = augmenter.time_warp(context, future, hr)
@@ -484,9 +568,13 @@ def train(args):
 
             hr_w = args.hr_loss_weight * min(1.0, global_step / max(1, args.hr_warmup_steps))
             dtw_w = dtw_epoch_w if (dtw_epoch_w > 0 and random.random() < args.soft_dtw_batch_prob) else 0.0
-            loss, ld = compute_loss(fwd_model, (context, future, hr), fe, args, fm, ddpm,
-                                    hr_loss_fn, hr_w, dtw_w, train=True)
-            (loss / args.accum_steps).backward()
+            sync_now = (b_idx + 1) % args.accum_steps == 0
+            ctx_mgr = fwd_model.no_sync() if (world > 1 and not sync_now and hasattr(fwd_model, 'no_sync')) \
+                else _nullctx()
+            with ctx_mgr:
+                loss, ld = compute_loss(fwd_model, (context, future, hr), fe, args, fm, ddpm,
+                                        hr_loss_fn, hr_w, dtw_w, train=True)
+                (loss / args.accum_steps).backward()
 
             loss_sum += loss.detach()
             for k, v in ld.items():
@@ -494,7 +582,7 @@ def train(args):
                 counts[k] = counts.get(k, 0) + 1
             n_batches += 1
 
-            if (b_idx + 1) % args.accum_steps == 0:
+            if sync_now:
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 optimizer.step()
                 lr_scheduler.step()
@@ -513,6 +601,9 @@ def train(args):
                         wandb_run.log(log, step=global_step)
 
         # ── Epoch stats (single sync point) ──
+        if world > 1:
+            dist.all_reduce(loss_sum)
+            loss_sum /= world
         avg_loss = (loss_sum / max(n_batches, 1)).item()
         avg_comp = {k: float(v) / counts[k] for k, v in sums.items()}
         elapsed = time.time() - t0
@@ -520,19 +611,20 @@ def train(args):
         # ── Validation: EMA weights, fixed noise/timesteps ──
         ema.apply_to(model)
         model.eval()
-        gen = torch.Generator(device=device).manual_seed(1234)
-        v_sum, v_flow, v_hr, v_n = 0.0, 0.0, 0.0, 0
+        gen = torch.Generator(device=device).manual_seed(1234 + rank)
+        vacc = torch.zeros(4, device=device, dtype=torch.float64)  # sum, flow, hr, n
         with torch.no_grad():
             for vb, (c_v, f_v, h_v) in enumerate(val_loader):
                 if args.val_max_batches and vb >= args.val_max_batches:
                     break
-                vl, vd = compute_loss(model, (c_v.to(device), f_v.to(device), h_v.to(device)), fe, args,
-                                      fm, ddpm, hr_loss_fn, args.hr_loss_weight, 0.0,
+                vl, vd = compute_loss(model, (c_v.to(device).float(), f_v.to(device).float(), h_v.to(device)),
+                                      fe, args, fm, ddpm, hr_loss_fn, args.hr_loss_weight, 0.0,
                                       train=False, generator=gen)
-                v_sum += vl.item()
-                v_flow += vd['primary_loss'].item()
-                v_hr += vd['hr_loss'].item()
-                v_n += 1
+                vacc += torch.stack([vl.detach().double(), vd['primary_loss'].double(),
+                                     vd['hr_loss'].double(), torch.ones((), device=device, dtype=torch.float64)])
+        if world > 1:
+            dist.all_reduce(vacc)
+        v_sum, v_flow, v_hr, v_n = vacc.tolist()
         ema.restore(model)
         model.train()
         val_loss = v_sum / max(v_n, 1)
@@ -568,30 +660,36 @@ def train(args):
             patience_counter += 1
 
         # ── Checkpoints ──
-        state = full_state(epoch + 1)
-        atomic_save(state, last_path)
-        if improved:
+        state = full_state(epoch + 1) if main else None
+        if main:
+            atomic_save(state, last_path)
+        if main and improved:
             atomic_save({k: state[k] for k in ('epoch', 'global_step', 'model', 'ema', 'best_val_loss',
                                                  'args', 'use_flow_matching', 'split')},
                         os.path.join(args.output_dir, 'dit_ecg_best.pt'))
             print(f'   🏆 New best Val(EMA) {best_val:.5f}')
-        if (epoch + 1) % args.save_every == 0:
+        if main and (epoch + 1) % args.save_every == 0:
             atomic_save(state, os.path.join(args.output_dir, f'dit_ecg_epoch_{epoch + 1:03d}.pt'))
+        if world > 1:
+            dist.barrier()
         if not improved and patience_counter >= args.patience:
             print(f'\n⏹️  Early stopping: no improvement for {args.patience} epochs (best {best_val:.5f})')
             break
 
     # ── Final EMA export ──
-    ema.apply_to(model)
-    torch.save(model.state_dict(), os.path.join(args.output_dir, 'dit_ecg_ema_final.pt'))
-    ema.restore(model)
+    if main:
+        ema.apply_to(model)
+        torch.save(model.state_dict(), os.path.join(args.output_dir, 'dit_ecg_ema_final.pt'))
+        ema.restore(model)
     print('=' * 70)
     print(f'✅ Done. Best Val(EMA): {best_val:.5f}. EMA weights → {args.output_dir}/dit_ecg_ema_final.pt')
     if tb:
         tb.close()
     if wandb_run:
-        wandb_run.log({'final_best_val_loss': best_val})
+        wandb_run.summary['best_val_loss'] = best_val
         wandb_run.finish()
+    if world > 1:
+        dist.destroy_process_group()
 
 
 if __name__ == '__main__':

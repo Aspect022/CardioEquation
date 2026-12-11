@@ -71,3 +71,13 @@ checkpoints/runs/
 # Explicitly unignore src/data Python source files
 # (src/data/ was caught by the bare data/ rule above — fixed by removing it)
 
+
+# ── Secrets / run artifacts (run_all.sh) ────
+.env
+logs/
+data/_downloads/
+data/mimic_iv_ecg/
+data/mimic_iv_ecg_processed.npz
+data/chapman_processed.npz
+*.tmp.npz
+!.env.example

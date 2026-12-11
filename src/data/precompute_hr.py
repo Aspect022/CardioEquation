@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 import math
+import os
 from pathlib import Path
 from tqdm import tqdm
 
@@ -218,8 +219,11 @@ def process_npz_file(npz_path, extractor):
     if not p.exists():
         print(f"  ⏭️  Skipping {npz_path} (not found)")
         return
-    data = np.load(npz_path, allow_pickle=False)
-    out = {k: data[k] for k in data.files}
+    with np.load(npz_path, allow_pickle=False) as data:  # closed before the atomic replace
+        if 'hr_future' in data.files and os.environ.get('FORCE_HR') != '1':
+            print(f"  ✅ {npz_path} already has hr_future (set FORCE_HR=1 to recompute)")
+            return
+        out = {k: data[k] for k in data.files}
     if 'future' in out and 'context' in out:
         print(f"\n📊 {npz_path}: future {out['future'].shape}, context {out['context'].shape}")
         hr_f = extractor.extract_dataset(_as_2d(out['future']))
@@ -229,11 +233,13 @@ def process_npz_file(npz_path, extractor):
               f"range=[{hr_f.min():.0f}, {hr_f.max():.0f}] | "
               f"|future-context| median={np.median(np.abs(hr_f - hr_c)):.1f} bpm")
     else:
-        key = 'signals' if 'signals' in out else data.files[0]
+        key = 'signals' if 'signals' in out else next(iter(out))
         hr = extractor.extract_dataset(_as_2d(out[key]))
         out['hr_labels'] = hr
         print(f"   legacy file — hr_labels from '{key}': mean={hr.mean():.1f}, std={hr.std():.1f}")
-    np.savez_compressed(str(p), **out)
+    tmp = str(p) + '.tmp.npz'
+    np.savez(tmp, **out)          # uncompressed (large files, re-read every run); atomic replace
+    os.replace(tmp, str(p))
     print(f"   ✅ Saved → {npz_path}")
 
 
@@ -293,6 +299,7 @@ if __name__ == "__main__":
         "data/mitbih_forecasting.npz",
         "data/ptbxl_processed.npz",
         "data/chapman_processed.npz",
+        "data/mimic_iv_ecg_processed.npz",
     ]
 
     for path in npz_files:

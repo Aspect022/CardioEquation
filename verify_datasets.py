@@ -148,8 +148,8 @@ def check_mitbih_forecasting(checker):
             f"context: {context.shape}, future: {future.shape}"
         )
         checker.check(
-            "MIT-BIH format v2 (MLII, 500 Hz, contiguous pairs, record ids)",
-            'format_version' in data.files and int(data['format_version']) == 2,
+            "MIT-BIH format v3 (MLII, 500 Hz, contiguous pairs, record ids)",
+            'format_version' in data.files and int(data["format_version"]) == 3,
             "re-run: python download_all_datasets.py --process" if 'format_version' not in data.files else ""
         )
         checker.check("MIT-BIH has future-segment HR labels", 'hr_future' in data.files,
@@ -179,7 +179,7 @@ def check_mitbih_forecasting(checker):
         checker.check("No Inf values in data", not has_inf)
 
         # Value range check
-        ctx_std = context.std()
+        ctx_std = context[:2000].astype(np.float32).std()
         checker.check(
             "Data is normalized",
             0.1 < ctx_std < 5.0,
@@ -221,18 +221,38 @@ def check_ptbxl(checker):
     processed_path = os.path.join(DATA_DIR, 'ptbxl_processed.npz')
     if os.path.exists(processed_path):
         data = np.load(processed_path)
-        is_v2 = 'format_version' in data.files and int(data['format_version']) == 2
+        is_v3 = 'format_version' in data.files and int(data["format_version"]) == 3
         key = 'context' if 'context' in data.files else 'signals'
         checker.check(
-            "PTB-XL processed data (format v2: 500 Hz, lead II, context/future pairs)", is_v2,
+            "PTB-XL processed data (format v3: 500 Hz, lead II, context/future pairs)", is_v3,
             f"{key}: {data[key].shape}, patients: {len(np.unique(data['patient_ids']))}"
-            + ("" if is_v2 else " — LEGACY format, re-run: python download_all_datasets.py --process")
+            + ("" if is_v3 else " — LEGACY format, re-run: python download_all_datasets.py --process")
         )
         checker.check("PTB-XL has future-segment HR labels", 'hr_future' in data.files,
                       "" if 'hr_future' in data.files else "run: python src/data/precompute_hr.py")
     else:
         checker.warn("PTB-XL not processed yet",
                       "Run: python download_all_datasets.py --process")
+
+
+def check_processed(checker, label, fname, required=False):
+    """Generic check of a format-v3 processed file (Chapman, MIMIC-IV-ECG)."""
+    path = os.path.join(DATA_DIR, fname)
+    print(f"\n📂 {label}: {path}")
+    if not os.path.exists(path):
+        (checker.check if required else checker.warn)(f"{label} processed file missing",
+                                                      "Run: python download_all_datasets.py")
+        return
+    d = np.load(path)
+    ok = 'format_version' in d.files and int(d['format_version']) == 3
+    checker.check(f"{label} format v3", ok, f"context {d['context'].shape}, "
+                  f"patients {len(np.unique(d['patient_ids'])):,}")
+    checker.check(f"{label} has future-segment HR labels", 'hr_future' in d.files,
+                  "" if 'hr_future' in d.files else "run: python src/data/precompute_hr.py")
+    if 'hr_future' in d.files:
+        hr = d['hr_future']
+        checker.check(f"{label} HR labels plausible", 50 < float(np.nanmedian(hr)) < 110,
+                      f"median {np.nanmedian(hr):.1f} bpm")
 
 
 def check_cpsc2018(checker):
@@ -372,7 +392,8 @@ def main():
     check_mitbih(checker)
     check_mitbih_forecasting(checker)
     check_ptbxl(checker)
-    check_cpsc2018(checker)
+    check_processed(checker, 'Chapman-Shaoxing/Ningbo', 'chapman_processed.npz')
+    check_processed(checker, 'MIMIC-IV-ECG', 'mimic_iv_ecg_processed.npz')
     check_clinical_data(checker)
     check_model_code(checker)
     check_dependencies(checker)

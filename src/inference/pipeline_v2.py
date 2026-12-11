@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
-from src.models.dit_ecg import dit_ecg_b, dit_ecg_s, load_dit_weights
+from src.models.dit_ecg import build_dit, load_dit_weights
 from src.models.feature_extractor_pt import FeatureExtractorPT
 from src.training.noise_scheduler import CosineNoiseScheduler
 from src.training.flow_matching import FlowMatchingScheduler
@@ -41,6 +41,7 @@ class ECGPipelineV2:
         dit_weights_path,
         fe_weights_path=None,
         model_size='B',
+        patch_size=10,
         use_flow_matching=True,
         device=None,
     ):
@@ -49,10 +50,11 @@ class ECGPipelineV2:
 
         # Load models
         print(f"🔧 Loading DiT-ECG-{model_size} (Run 6)...")
-        if model_size == 'S':
-            self.model = dit_ecg_s()
-        else:
-            self.model = dit_ecg_b()
+        meta = torch.load(dit_weights_path, map_location='cpu', weights_only=False)
+        ck_args = meta.get('args', {}) if isinstance(meta, dict) else {}
+        model_size = ck_args.get('model_size', model_size)
+        self.model = build_dit(model_size, patch_size=ck_args.get('patch_size', patch_size))
+        del meta
 
         # Any train_dit.py checkpoint format; prefers EMA weights; strict loading
         loaded = load_dit_weights(self.model, dit_weights_path, prefer_ema=True, map_location='cpu')

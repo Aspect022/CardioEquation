@@ -75,3 +75,54 @@ python src/tests/test_final_run.py
    - Re-ID is above chance.
    - Epoch time × 750 fits the GPU budget.
 3. Then run `./run_training.sh dit` (or the full pipeline).
+
+---
+
+# Scale-up for the GPU cluster (format v3) — 2026-12-11
+
+Goal changed from "fit the budget" to "best possible model". The cluster command is:
+
+```bash
+git clone https://github.com/Aspect022/CardioEquation.git && cd CardioEquation
+cp .env.example .env      # add WANDB_API_KEY (optional)
+bash run_all.sh           # setup → tests → smoke (DDP) → data → encoder → DiT → eval → report → local commit
+```
+
+`bash run_all.sh pilot` runs the same pipeline with 25 DiT epochs, and `bash run_all.sh smoke` runs setup, the tests, and a tiny synthetic DDP run. Every step resumes after a crash. The log goes to `logs/run_<mode>_<time>.log`, and the report goes to `outputs/eval_<mode>/REPORT.md`.
+
+## Data (format v3; the files are re-processed automatically)
+
+| Change | Why |
+|---|---|
+| **MIMIC-IV-ECG added** (open access, about 800k 10 s ECGs from about 160k patients) | About 10× more data. Patients have several ECGs, which gives real cross-session positives for SupCon and Re-ID. `USE_MIMIC=0` turns it off. |
+| **Single-zip downloads** from PhysioNet (MIT-BIH, PTB-XL, Chapman, MIMIC) with wget/curl resume | The recursive wget made about 100k HTTP requests. |
+| **Chapman "already downloaded" check fixed** | This database uses `.mat` signal files, not `.dat`, so the old check never passed and the full crawl ran on every run. The full 45,152 records are now used (the docs said 10,646). |
+| **CPSC2018 removed from the default download** | It pointed at `challenge-2018`, which is the ~135 GB sleep database, not CPSC. |
+| **Same filter for every source:** zero-phase 0.5–100 Hz band-pass plus 50/60 Hz notches | PTB-XL, Chapman and MIMIC are raw and carry baseline wander and mains hum. Without filtering, the generator spends capacity on artifacts. |
+| **Quality gate:** more than 1% NaN, flat-line or saturation (more than 50% zero diffs), or \|z\| > 25 → rejected | Lead-off, pacer spikes and electrode pops. |
+| **float16 storage, uncompressed `.npz`, parallel processing** | About 9 GB in RAM for the full set (instead of 18 GB) per DDP process. Data is cast to fp32 on the GPU. |
+
+## Training
+
+- **Multi-GPU DDP** (`torchrun`, chosen by `run_all.sh`). Each rank draws its own HR-balanced stream, gradient accumulation uses `no_sync`, validation is sharded and all-reduced, and checkpoints and W&B logging happen on rank 0 only.
+- **Model sizes S/B/L/XL** and **`--patch_size`**. The default full run is DiT-ECG-L (about 460M parameters) with patch 5 (500 tokens): finer QRS detail, and the standard DiT scaling result that a smaller patch gives better samples.
+- Defaults: global batch 1024, LR 1e-4, warmup 5k, at most 500 epochs, early-stopping patience 60, EMA 0.9999. The final evaluation uses 2000 held-out patients and the midpoint sampler.
+- `HREmbedding` always routes through `torch.where`. Without that, the null embedding sometimes got no gradient, which crashes DDP, and the check caused a GPU sync.
+- The contrastive encoder uses batch 1024. Re-ID is now **patient-level** (one recording per held-out patient), which matters once patients have several ECGs.
+
+## Weights & Biases
+
+- Set `WANDB_API_KEY` (plus optional `WANDB_ENTITY`/`WANDB_PROJECT`) in `.env`. It is never committed.
+- All runs of one invocation share a W&B group: contrastive, DiT and evaluation.
+- The DiT run id is saved in `<output_dir>/wandb_run_id.txt`, so a resumed run continues the same W&B run.
+- With no key, W&B is disabled and TensorBoard still logs.
+
+## HR labels — validation (kept as is)
+
+| Labeller | MIT-BIH, all 46 records, vs cardiologist beats | MIMIC sample (393 ECGs) vs the machine's RR interval |
+|---|---|---|
+| ACF only | MAE 6.11, median 0.42 | MAE 3.91 |
+| **Hybrid (in use)** | MAE 4.22, median 0.39, 84.8% within 5 bpm | **MAE 3.09**, 85.8% within 5 bpm |
+| Beat counting only | **MAE 2.22**, 90.6% within 5 bpm | MAE 3.44 |
+
+The errors are concentrated in arrhythmic MIT-BIH records (203, 208, 233, 232). Beat counting wins on MIT-BIH, but the hybrid wins on MIMIC, which is about 85% of the training data, so the hybrid is kept. Report HR metrics per source, and stratify by rhythm (sinus vs. not) in the paper.

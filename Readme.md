@@ -7,6 +7,14 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Active%20Development-yellow.svg)](#)
 
+> 🚀 **Run everything on a GPU server (one command):**
+> ```bash
+> git clone https://github.com/Aspect022/CardioEquation.git && cd CardioEquation
+> cp .env.example .env   # add WANDB_API_KEY (optional)
+> bash run_all.sh        # setup → tests → data (MIT-BIH, PTB-XL, Chapman, MIMIC-IV-ECG) → encoder → DiT → eval → report
+> ```
+> Details: [docs/final_run_changes.md](docs/final_run_changes.md)
+
 > 📘 **New to the project?** Read the [Complete Project Overview](PROJECT_OVERVIEW.md) for an in-depth understanding of everything from inception to current state.
 
 ---
