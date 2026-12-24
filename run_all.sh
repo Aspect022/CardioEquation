@@ -106,7 +106,7 @@ commit_results() {
 }
 report() { python scripts/make_report.py "$RUN" "$OUT" "$LOG" >/dev/null 2>&1 || true; }
 
-step "CardioEquation $MODE — run dir $RUN — budget ${CAMPAIGN_HOURS}h (ends $(date -d "@$T_END" '+%a %d %b %H:%M'))"
+step "CardioEquation $MODE — run dir $RUN — budget ${CAMPAIGN_HOURS}h, counted once the data is ready"
 echo "   host $(hostname) | commit $(git rev-parse --short HEAD 2>/dev/null) | models: $MODELS | log: $LOG"
 status setup running
 
