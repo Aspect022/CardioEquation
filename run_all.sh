@@ -76,7 +76,7 @@ step() { echo ""; echo "========================================================
          echo "  [$(date '+%m-%d %H:%M')] $*  (elapsed $(hms $(( $(now) - T_START ))), left $(hms $(( T_END - $(now) ))))";
          echo "============================================================"; }
 status() {  # status <stage> <state> <note>
-    python - "$RUN/status.json" "$1" "$2" "${3:-}" <<'PY' 2>/dev/null || true
+    "$(command -v python || command -v python3)" - "$RUN/status.json" "$1" "$2" "${3:-}" <<'PY' 2>/dev/null || true
 import json, os, sys, time
 p, stage, state, note = sys.argv[1:5]
 d = json.load(open(p)) if os.path.exists(p) else {}
@@ -135,13 +135,19 @@ setup_env() {
     local idx=""
     if [ -n "$DRIVER_CUDA" ]; then
         awk_ge() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a>=b)}'; }
-        if awk_ge "$DRIVER_CUDA" 12.8; then idx=cu128; elif awk_ge "$DRIVER_CUDA" 12.6; then idx=cu126
+        if awk_ge "$DRIVER_CUDA" 13.0; then idx=cu130; elif awk_ge "$DRIVER_CUDA" 12.8; then idx=cu128; elif awk_ge "$DRIVER_CUDA" 12.6; then idx=cu126
         elif awk_ge "$DRIVER_CUDA" 12.4; then idx=cu124; elif awk_ge "$DRIVER_CUDA" 12.1; then idx=cu121; else idx=cu118; fi
     fi
     if ! python -c "import torch,sys; sys.exit(0 if (torch.cuda.is_available() or not '$idx') else 1)" 2>/dev/null; then
-        if [ -n "$idx" ]; then pip install -q --upgrade --force-reinstall torch --index-url "https://download.pytorch.org/whl/$idx" || return 1
+        if [ -n "$idx" ]; then
+            # Fallbacks: an older CUDA index, then PyPI (its Linux wheel is a CUDA build too).
+            pip install -q --upgrade --force-reinstall torch --index-url "https://download.pytorch.org/whl/$idx" \
+              || { [ "$idx" = cu130 ] && pip install -q --upgrade --force-reinstall torch --index-url "https://download.pytorch.org/whl/cu128"; } \
+              || pip install -q --upgrade --force-reinstall torch || return 1
         else pip install -q torch || return 1; fi
     fi
+    python -c "import torch, sys; sys.exit(0 if (torch.cuda.is_available() or not '$idx') else 1)" \
+        || { echo "   ❌ torch $(python -c 'import torch; print(torch.__version__)' 2>/dev/null) cannot use the GPU (driver CUDA $DRIVER_CUDA)"; return 1; }
     pip install -q -r requirements_pytorch.txt || return 1
     python -c "import torch; print(f'   torch {torch.__version__} | CUDA {torch.cuda.is_available()} | GPUs {torch.cuda.device_count()}')"
 }

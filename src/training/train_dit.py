@@ -634,6 +634,12 @@ def train(args):
             for _ in range(ck.get('global_step', 0)):
                 lr_scheduler.step()
         start_epoch = ck.get('epoch', 0)
+        # Keep the deadline-fitted epoch plan (and so the cosine LR curve) across restarts;
+        # otherwise the first epoch after a crash would run on the --epochs 1000 schedule.
+        planned = (ck.get('args') or {}).get('epochs')
+        if args.deadline and planned and start_epoch < planned < args.epochs:
+            args.epochs = int(planned)
+            sched_ref['total'] = args.epochs * steps_per_epoch
         if world > 1:  # fresh per-rank streams after resume (RNG state is per process)
             torch.manual_seed(args.seed + 1000 * rank + start_epoch)
         global_step = ck.get('global_step', 0)
@@ -675,8 +681,8 @@ def train(args):
     nonfinite = 0
     epoch_wall = None
     epoch = start_epoch
+    wall0 = time.time()  # measured re-plan to re-plan, so checkpoint saves are included
     while epoch < args.epochs:
-        wall0 = time.time()
         model.train()
         t0 = time.time()
         optimizer.zero_grad(set_to_none=True)
@@ -808,6 +814,26 @@ def train(args):
         else:
             patience_counter += 1
 
+        # ── Wall-clock deadline: fit the remaining epochs (identical decision on all ranks).
+        # Done BEFORE saving, so the checkpoint carries the current plan into a restart. ──
+        deadline_stop = False
+        if args.deadline:
+            done_epochs = epoch + 1
+            this_wall = agree_max(time.time() - wall0, device, world)
+            wall0 = time.time()
+            epoch_wall = this_wall if epoch_wall is None else max(0.7 * epoch_wall + 0.3 * this_wall, this_wall * 0.9)
+            remaining = agree_max(args.deadline - time.time(), device, world) - 600  # 10 min safety
+            fit = done_epochs + int(max(0.0, remaining) // (1.05 * epoch_wall))
+            if fit < args.epochs:
+                if fit <= done_epochs:
+                    deadline_stop = True
+                else:
+                    print(f'   ⏰ Deadline: epoch takes {epoch_wall / 60:.1f} min -> training for {fit} epochs '
+                          f'(was {args.epochs}); cosine LR re-fitted')
+                    args.epochs = fit
+                    sched_ref['total'] = args.epochs * steps_per_epoch
+                    safe_log(wandb_run, {'planned_epochs': args.epochs}, global_step)
+
         # ── Checkpoints ──
         if main:
             state = full_state(epoch + 1)
@@ -832,22 +858,9 @@ def train(args):
         if not improved and patience_counter >= args.patience:
             print(f'\n⏹️  Early stopping: no improvement for {args.patience} epochs (best {best_val:.5f})')
             break
-
-        # ── Wall-clock deadline: fit the remaining epochs (identical decision on all ranks) ──
-        if args.deadline:
-            this_wall = agree_max(time.time() - wall0, device, world)
-            epoch_wall = this_wall if epoch_wall is None else max(0.7 * epoch_wall + 0.3 * this_wall, this_wall * 0.9)
-            remaining = agree_max(args.deadline - time.time(), device, world) - 600  # 10 min safety
-            fit = epoch + int(max(0.0, remaining) // (1.05 * epoch_wall))
-            if fit < args.epochs:
-                if fit <= epoch:
-                    print(f'\n⏰ Deadline reached — stopping after epoch {epoch} (best {best_val:.5f})')
-                    break
-                print(f'   ⏰ Deadline: epoch takes {epoch_wall / 60:.1f} min -> training for {fit} epochs '
-                      f'(was {args.epochs}); cosine LR re-fitted')
-                args.epochs = fit
-                sched_ref['total'] = args.epochs * steps_per_epoch
-                safe_log(wandb_run, {'planned_epochs': args.epochs}, global_step)
+        if deadline_stop:
+            print(f'\n⏰ Deadline reached — stopping after epoch {epoch} (best {best_val:.5f})')
+            break
 
     # ── Final EMA export + DONE marker (the supervisor checks it) ──
     if main:
