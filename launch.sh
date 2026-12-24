@@ -37,7 +37,25 @@ if [ ! -f .env ] && [ -f .env.enc ]; then
     done
     unset PASS
 fi
-[ -f .env ] && grep -q '^WANDB_API_KEY=.\+' .env && echo "W&B: key present in .env" || echo "W&B: no key — training runs without W&B (local logs + TensorBoard)."
+# ── W&B key: check it ONLINE now, while you are still at the terminal ──
+WB_KEY="$(grep -m1 '^WANDB_API_KEY=' .env 2>/dev/null | cut -d= -f2- | tr -d '\r"'"'"' ')"
+if [ -z "$WB_KEY" ]; then
+    echo "W&B: no key — training runs without W&B (local logs + TensorBoard)."
+else
+    WB_USER="$(printf 'user = "api:%s"\n' "$WB_KEY" | curl -s -m 20 -K - -H 'Content-Type: application/json' \
+        -d '{"query":"{ viewer { username } }"}' https://api.wandb.ai/graphql \
+        | grep -o '"username":"[^"]*"' | cut -d'"' -f4)"
+    if [ -n "$WB_USER" ]; then
+        echo "✅ W&B: key valid (user $WB_USER) — project ${WANDB_PROJECT:-$(grep -m1 '^WANDB_PROJECT=' .env | cut -d= -f2- | tr -d '\r')}"
+    else
+        echo ""
+        echo "❌❌ W&B KEY REJECTED (expired, revoked or wrong), or api.wandb.ai is unreachable."
+        echo "    Make a new key at https://wandb.ai/authorize and put it in .env (WANDB_API_KEY=...)."
+        read -r -p "    Start anyway WITHOUT W&B (local logs + TensorBoard only)? [y/N] " ANS
+        case "$ANS" in y|Y) echo "Continuing without W&B." ;; *) echo "Aborted — nothing started."; exit 1 ;; esac
+    fi
+fi
+unset WB_KEY
 
 # ── sleep inhibitor ──
 INHIBIT=()

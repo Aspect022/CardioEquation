@@ -181,7 +181,7 @@ source venv_v2/bin/activate
 
 # W&B: never fatal
 WB=()
-if [ -n "${WANDB_API_KEY:-}" ] && python -c "import os, wandb; wandb.login(key=os.environ['WANDB_API_KEY'], relogin=True)" >/dev/null 2>&1; then
+if [ -n "${WANDB_API_KEY:-}" ] && python -c "import os, wandb; wandb.login(key=os.environ['WANDB_API_KEY'], relogin=True, verify=True)" >/dev/null 2>&1; then
     echo "   ✅ W&B logged in — group: $WANDB_RUN_GROUP (project $WANDB_PROJECT)"
 else
     echo "   ℹ️  W&B unavailable (no/invalid WANDB_API_KEY) — local logs + TensorBoard only"
