@@ -58,7 +58,8 @@ NGPU_REQ="${NGPU:-auto}"
 [ "$MODE" = pilot ] && { MODELS="L"; CAMPAIGN_HOURS="${PILOT_HOURS:-8}"; }
 [ "$MODE" = quick ] && { USE_MIMIC=0; CAMPAIGN_HOURS=1; }
 SOURCES="mitbih ptbxl chapman"; [ "$MODE" = quick ] && SOURCES="mitbih"
-T_END=$(( T_START + CAMPAIGN_HOURS * 3600 ))
+CAMPAIGN_SECS=$(awk -v h="$CAMPAIGN_HOURS" 'BEGIN{printf "%d", h*3600}')   # decimals allowed, e.g. 2.5
+T_END=$(( T_START + CAMPAIGN_SECS ))
 
 RUN="runs/${MODE}_${TS}"                 # checkpoints (git-ignored)
 OUT="outputs/${MODE}_${TS}"              # reports + metrics (committed)
@@ -89,6 +90,11 @@ d[stage] = {'state': state, 'note': note, 'time': time.strftime('%Y-%m-%d %H:%M'
 json.dump(d, open(p, 'w'), indent=1)
 PY
     echo "   📌 $1: $2 ${3:+— $3}"
+    # Optional phone notification: NTFY_TOPIC=<random-name>, app "ntfy" subscribed to that topic
+    if [ -n "${NTFY_TOPIC:-}" ]; then
+        curl -s -m 15 -H "Title: CardioEquation $1: $2" -d "${3:-$2} ($(date '+%H:%M'))" \
+            "https://ntfy.sh/${NTFY_TOPIC}" >/dev/null 2>&1 &
+    fi
 }
 retry() {  # retry <attempts> <sleep_s> <cmd...>
     local n=$1 s=$2 i; shift 2
@@ -260,7 +266,7 @@ echo "   Data ${DATA_GB} GB × ${NGPU} processes vs ${AVAIL_GB} GB RAM available
 
 # The training budget starts NOW: download/processing time is unknown in advance and is not counted.
 if [ "${CLOCK_AFTER_DATA:-1}" = 1 ]; then
-    T_END=$(( $(now) + CAMPAIGN_HOURS * 3600 ))
+    T_END=$(( $(now) + CAMPAIGN_SECS ))
     echo "   ⏱️  Data ready — the ${CAMPAIGN_HOURS} h training budget starts now (ends $(date -d "@$T_END" '+%a %d %b %H:%M'))"
 fi
 
