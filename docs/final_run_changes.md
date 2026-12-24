@@ -148,7 +148,7 @@ The campaign is a fresh identity encoder followed by DiT-ECG **B → L → XL**,
 | Any other crash | Up to 8 resumed attempts per model. If all fail, the campaign moves on to the next model. |
 | Time | Each model gets a share of the remaining time, proportional to its FLOPs. Training measures its epoch time and fits the epoch count and cosine LR to its deadline. Unused time rolls over to the next model. |
 | Disk | Periodic snapshots hold EMA weights only, and only the newest 3 are kept. A failed save warns and training continues. MIMIC raw files are deleted after processing. MIMIC is skipped if less than 180 GB is free. |
-| MIMIC download slow or failing | Runs in the background with 3 retries and a 10 h cap; otherwise training goes ahead without it. |
+| MIMIC download slow or failing | Runs in the background with 3 retries and a 24 h cap; otherwise training goes ahead without it. The CAMPAIGN_HOURS budget starts only once the data is ready. |
 | Encoder fails | Retries with batch 1024 → 512 → 256. If all fail, the DiTs train without identity conditioning (recorded in the status). |
 | Multi-GPU fails in smoke | The campaign falls back to 1 GPU. |
 | W&B down or no key | Logging failures are ignored; TensorBoard and local logs continue. |

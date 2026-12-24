@@ -16,12 +16,13 @@
 #  one starts. Training resumes from its last epoch after any crash.
 #
 #  Settings (export, or put in .env):
-#    CAMPAIGN_HOURS=90      wall-clock budget from launch to final report
+#    CAMPAIGN_HOURS=90      budget for encoder + training + evaluation, counted from when the data
+#                           is ready (download time is not counted; CLOCK_AFTER_DATA=0 counts from launch)
 #    MODELS="B L XL"        model sizes, trained in this order
 #    PATCH_SIZE=5           samples per token (500 tokens)
 #    GLOBAL_BATCH=1024      effective batch, kept constant whatever the GPU count
 #    USE_MIMIC=1            include MIMIC-IV-ECG (falls back to 0 if disk/time short)
-#    MIMIC_TIMEOUT_H=10     give up on MIMIC download+processing after this long
+#    MIMIC_TIMEOUT_H=24     give up on MIMIC download+processing after this long
 #    ENCODER_EPOCHS=100     identity encoder epochs (also capped at ENCODER_MAX_H)
 #    ENCODER_MAX_H=6
 #    EVAL_SAMPLES=2000
@@ -47,7 +48,7 @@ MODELS="${MODELS:-B L XL}"
 PATCH_SIZE="${PATCH_SIZE:-5}"
 GLOBAL_BATCH="${GLOBAL_BATCH:-1024}"
 USE_MIMIC="${USE_MIMIC:-1}"
-MIMIC_TIMEOUT_H="${MIMIC_TIMEOUT_H:-10}"
+MIMIC_TIMEOUT_H="${MIMIC_TIMEOUT_H:-24}"
 ENCODER_EPOCHS="${ENCODER_EPOCHS:-100}"
 ENCODER_MAX_H="${ENCODER_MAX_H:-6}"
 EVAL_SAMPLES="${EVAL_SAMPLES:-2000}"
@@ -234,6 +235,12 @@ AVAIL_GB=$(awk '/MemAvailable/ {print $2/1048576}' /proc/meminfo)
 DATA_FRACTION=$(python -c "a,d,n=$AVAIL_GB,$DATA_GB,$NGPU; need=d*n*1.6+16; print(f'{max(0.1,min(1.0,(a-16)/max(d*n*1.6,1e-6))):.2f}' if need>a else '1.00')")
 DATA_FRACTION="${DATA_FRACTION:-1.00}"; [ -n "$DATA_FRACTION" ] || DATA_FRACTION=1.00
 echo "   Data ${DATA_GB} GB × ${NGPU} processes vs ${AVAIL_GB} GB RAM available -> data fraction ${DATA_FRACTION}"
+
+# The training budget starts NOW: download/processing time is unknown in advance and is not counted.
+if [ "${CLOCK_AFTER_DATA:-1}" = 1 ]; then
+    T_END=$(( $(now) + CAMPAIGN_HOURS * 3600 ))
+    echo "   ⏱️  Data ready — the ${CAMPAIGN_HOURS} h training budget starts now (ends $(date -d "@$T_END" '+%a %d %b %H:%M'))"
+fi
 
 # ── 6. Identity encoder (fresh) ───────────────────────────────────────────
 step "6. Identity encoder — fresh SupCon training"
