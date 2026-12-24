@@ -571,6 +571,8 @@ def main():
     ap.add_argument('--mimic', action='store_true')
     ap.add_argument('--no_mimic', action='store_true', help='Skip MIMIC-IV-ECG (34 GB)')
     ap.add_argument('--process', action='store_true', help='Only process (skip downloads)')
+    ap.add_argument('--download_only', action='store_true',
+                    help='Download + extract only (no processed .npz is written, so a running training is unaffected)')
     ap.add_argument('--keep_zips', action='store_true', help='Keep zip files after extraction')
     ap.add_argument('--mimic_max_records', type=int, default=0, help='Debug: cap MIMIC records (0 = all)')
     args = ap.parse_args()
@@ -589,7 +591,8 @@ def main():
     for s in sources:
         if not args.process:
             results[f'{s}_download'] = dl[s](keep_zip=args.keep_zips)
-        results[f'{s}_process'] = proc[s]()
+        if not args.download_only:
+            results[f'{s}_process'] = proc[s]()
 
     print("\n" + "=" * 60 + f"\n📊 Summary ({time.time() - t0:.0f}s):")
     for k, ok in results.items():
@@ -597,7 +600,7 @@ def main():
     if not all(results.values()):
         print("\n⚠️  Some steps failed — re-run the same command to resume.")
         sys.exit(1)
-    print("\n✅ All requested datasets ready. Next: python src/data/precompute_hr.py")
+    print("\n✅ All requested datasets ready." + (" (download only — processing happens in the next run)" if args.download_only else " Next: python src/data/precompute_hr.py"))
 
 
 if __name__ == '__main__':
