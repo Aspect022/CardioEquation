@@ -10,6 +10,8 @@
 #                        each evaluated; everything fitted into CAMPAIGN_HOURS
 #    pilot               fresh encoder + DiT-ECG-L for <= 6 h
 #    smoke               setup + tests + tiny synthetic multi-GPU run (minutes)
+#    quick               smoke + MIT-BIH only (77 MB) + real-data preflight: encoder ->
+#                        DiT -> evaluation on a tiny budget (~20-30 min). Run it in the foreground.
 #
 #  Design rule: NOTHING here should end the campaign early. Every stage retries,
 #  falls back, and is bounded in time; a failed model is recorded and the next
@@ -32,7 +34,7 @@ set -uo pipefail          # deliberately NOT -e: every failure is handled explic
 cd "$(dirname "$(readlink -f "$0")")"
 ROOT="$(pwd)"
 MODE="${1:-campaign}"
-case "$MODE" in campaign|pilot|smoke) ;; *) echo "Usage: bash run_all.sh [campaign|pilot|smoke]"; exit 2 ;; esac
+case "$MODE" in campaign|pilot|smoke|quick) ;; *) echo "Usage: bash run_all.sh [campaign|pilot|smoke|quick]"; exit 2 ;; esac
 
 TS="${CAMPAIGN_TS:-$(date '+%Y%m%d_%H%M%S')}"
 mkdir -p logs
@@ -54,6 +56,8 @@ ENCODER_MAX_H="${ENCODER_MAX_H:-6}"
 EVAL_SAMPLES="${EVAL_SAMPLES:-2000}"
 NGPU_REQ="${NGPU:-auto}"
 [ "$MODE" = pilot ] && { MODELS="L"; CAMPAIGN_HOURS="${PILOT_HOURS:-8}"; }
+[ "$MODE" = quick ] && { USE_MIMIC=0; CAMPAIGN_HOURS=1; }
+SOURCES="mitbih ptbxl chapman"; [ "$MODE" = quick ] && SOURCES="mitbih"
 T_END=$(( T_START + CAMPAIGN_HOURS * 3600 ))
 
 RUN="runs/${MODE}_${TS}"                 # checkpoints (git-ignored)
@@ -112,7 +116,9 @@ status setup running
 
 # ── 0. System ──────────────────────────────────────────────────────────────
 PY=""
-for c in python3.12 python3.11 python3.13 python3.10 python3; do
+# Inside a container that ships CUDA PyTorch (e.g. NGC nvcr.io/nvidia/pytorch), use that Python.
+python3 -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" >/dev/null 2>&1 && PY=python3
+[ -n "$PY" ] || for c in python3.12 python3.11 python3.13 python3.10 python3; do
     if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then PY="$c"; break; fi
 done
 [ -n "$PY" ] || { status setup FAILED "Python >= 3.10 not found"; exit 1; }
@@ -129,7 +135,15 @@ echo "   Python $($PY --version 2>&1 | cut -d' ' -f2) | GPUs $NGPU | RAM $(awk '
 # ── 1. Environment (retried) ──────────────────────────────────────────────
 step "1. Python environment"
 setup_env() {
-    [ -x venv_v2/bin/python ] || "$PY" -m venv venv_v2 || return 1
+    if [ ! -x venv_v2/bin/python ]; then
+        if "$PY" -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" >/dev/null 2>&1; then
+            echo "   Using the system's CUDA PyTorch (container) — venv with --system-site-packages"
+            "$PY" -m venv --system-site-packages venv_v2 \
+                || "$PY" -m venv --system-site-packages --without-pip venv_v2 || return 1
+        else
+            "$PY" -m venv venv_v2 || return 1
+        fi
+    fi
     # shellcheck disable=SC1091
     source venv_v2/bin/activate
     python -m pip install -q --upgrade pip wheel || return 1
@@ -150,6 +164,9 @@ setup_env() {
     python -c "import torch, sys; sys.exit(0 if (torch.cuda.is_available() or not '$idx') else 1)" \
         || { echo "   ❌ torch $(python -c 'import torch; print(torch.__version__)' 2>/dev/null) cannot use the GPU (driver CUDA $DRIVER_CUDA)"; return 1; }
     pip install -q -r requirements_pytorch.txt || return 1
+    # Optional: AWS CLI for fast dataset download from the AWS Open Data mirror (zips are the fallback)
+    command -v aws >/dev/null 2>&1 || pip install -q awscli \
+        || echo "   ⚠️  awscli not installed — datasets come from physionet.org zips (slower)"
     python -c "import torch; print(f'   torch {torch.__version__} | CUDA {torch.cuda.is_available()} | GPUs {torch.cuda.device_count()}')"
 }
 if ! retry 3 60 setup_env; then status setup FAILED "pip/venv failed 3x (network?)"; exit 1; fi
@@ -199,7 +216,7 @@ if [ "$USE_MIMIC" = 1 ]; then
     MIMIC_PID=$!
     echo "   MIMIC download/processing running in background (pid $MIMIC_PID, log logs/mimic_${TS}.log, limit ${MIMIC_TIMEOUT_H}h)"
 fi
-for src in mitbih ptbxl chapman; do
+for src in $SOURCES; do
     retry 3 120 timeout 3h python download_all_datasets.py --"$src" || echo "   ⚠️  $src failed after 3 attempts — continuing without it"
 done
 retry 2 30 python src/data/precompute_hr.py || echo "   ⚠️  HR labelling failed — unknown HR is trained as unconditional"
@@ -214,10 +231,15 @@ if python src/training/train_contrastive.py --epochs 1 --batch_size 512 --output
         --warmup_steps 10 --output_dir "$PF/dit" --fe_path "$PF/feature_extractor_contrastive.pt" --resume none \
         --no_wandb --no_tensorboard --num_workers 2 \
    && python src/evaluation/evaluate_dit.py --checkpoint "$PF/dit/dit_ecg_best.pt" \
-        --fe_path "$PF/feature_extractor_contrastive.pt" --output_dir "$PF/eval" --n_samples 64 --fm_steps 4 --no_wandb
-then status preflight OK "real-data path works end to end"
+        --fe_path "$PF/feature_extractor_contrastive.pt" --output_dir "$PF/eval" --n_samples 64 --fm_steps 4 --sampler midpoint --guidance 2.0 --no_wandb
+then status preflight OK "real-data path works end to end"; PREFLIGHT_OK=1
 else status preflight FAILED "real-data path failed — the campaign continues, but check the log"; fi
 rm -rf "$PF/dit"/*.pt
+if [ "$MODE" = quick ]; then
+    if [ "${PREFLIGHT_OK:-0}" = 1 ]; then
+        step "✅ QUICK TEST PASSED — setup, GPU, download, processing, encoder, DiT and evaluation all work. Launch: bash launch.sh"; exit 0
+    else step "❌ QUICK TEST: preflight failed — see the log above"; exit 1; fi
+fi
 
 # ── 5. Wait for MIMIC, then HR labels + verification ──────────────────────
 if [ -n "$MIMIC_PID" ]; then

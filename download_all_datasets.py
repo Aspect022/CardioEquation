@@ -66,6 +66,16 @@ ZIPS = {
     'mimic': f'{PN}/mimic-iv-ecg/mimic-iv-ecg-diagnostic-electrocardiogram-matched-subset-1.0.zip',
 }
 
+# AWS Open Data mirror (much faster than physionet.org). MIMIC-IV-ECG is NOT mirrored there.
+S3 = {
+    'mitbih': ('s3://physionet-open/mitdb/1.0.0/', []),
+    'ptbxl': ('s3://physionet-open/ptb-xl/1.0.3/',
+              ['--exclude', '*', '--include', 'records500/*',
+               '--include', 'ptbxl_database.csv', '--include', 'scp_statements.csv']),
+    'chapman': ('s3://physionet-open/ecg-arrhythmia/1.0.0/', []),
+}
+DL_CONNECTIONS = int(os.environ.get('DL_CONNECTIONS', '8'))   # parallel HTTP range requests per zip
+
 FORMAT_VERSION = 3
 SEG = 2500           # 5 s at 500 Hz
 TARGET_FS = 500
@@ -73,13 +83,121 @@ TARGET_FS = 500
 
 # ─── Download helpers ───────────────────────────────────────────────
 
+def _s3_sync(name, out_dir):
+    """Fast path: `aws s3 sync --no-sign-request` from the AWS Open Data mirror.
+    Returns True when the sync finished; False means "use the PhysioNet zip instead"."""
+    if name not in S3 or os.environ.get('NO_S3') == '1':
+        return False
+    aws = shutil.which('aws')
+    if not aws:
+        print("   ℹ️  AWS CLI not found (pip install awscli) — using the PhysioNet zip")
+        return False
+    src, filters = S3[name]
+    os.makedirs(out_dir, exist_ok=True)
+    # Private config file: 64 parallel requests without touching the user's ~/.aws/config
+    os.makedirs(DL_DIR, exist_ok=True)
+    cfg = os.path.join(DL_DIR, 'aws_config')
+    with open(cfg, 'w') as f:
+        f.write('[default]\ns3 =\n    max_concurrent_requests = 64\n')
+    env = dict(os.environ, AWS_EC2_METADATA_DISABLED='true', AWS_CONFIG_FILE=cfg)
+    print(f"   ⚡ aws s3 sync {src} -> {out_dir}")
+    for attempt in range(3):   # sync is incremental: a retry only fetches what is missing
+        rc = subprocess.run([aws, 's3', 'sync', '--no-sign-request', '--only-show-errors',
+                             src, out_dir] + filters, env=env).returncode
+        if rc == 0:
+            return True
+        print(f"      aws s3 sync exited {rc} (attempt {attempt + 1}/3)")
+        time.sleep(10)
+    print("   ⚠️  S3 sync failed — falling back to the PhysioNet zip")
+    return False
+
+
+def _parallel_download(url, part, n_conn):
+    """Download `url` into `part` with n_conn parallel HTTP range requests.
+    Resumable: finished 64 MB chunks are recorded in <part>.chunks. Returns True on success."""
+    import threading
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    ua = {'User-Agent': 'Wget/1.21'}
+    req = urllib.request.Request(url, method='HEAD', headers=ua)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        final_url, size = r.geturl(), int(r.headers.get('Content-Length') or 0)
+        ranges_ok = r.headers.get('Accept-Ranges', '').lower() == 'bytes'
+    if not size or not ranges_ok or n_conn <= 1:
+        return False
+    chunk = 64 << 20
+    n_chunks = (size + chunk - 1) // chunk
+    state = part + '.chunks'
+    done = set()
+    if os.path.exists(part) and os.path.getsize(part) == size and os.path.exists(state):
+        done = {int(x) for x in open(state).read().split()}
+    else:
+        with open(part, 'wb') as f:
+            f.truncate(size)
+        open(state, 'w').close()
+    lock = threading.Lock()
+    t0, got = time.time(), [0]
+
+    def fetch(i):
+        a, b = i * chunk, min(size, (i + 1) * chunk) - 1
+        for attempt in range(20):
+            try:
+                rq = urllib.request.Request(final_url, headers=dict(ua, Range=f'bytes={a}-{b}'))
+                with urllib.request.urlopen(rq, timeout=120) as r:
+                    if r.status != 206:
+                        raise IOError(f'HTTP {r.status} (range not honoured)')
+                    data = r.read()
+                if len(data) != b - a + 1:
+                    raise IOError(f'short read {len(data)}/{b - a + 1}')
+                with lock:
+                    with open(part, 'r+b') as f:
+                        f.seek(a)
+                        f.write(data)
+                    with open(state, 'a') as f:
+                        f.write(f'{i}\n')
+                    got[0] += len(data)
+                    k = len(done) + got[0] // chunk
+                    if k % 16 == 0:
+                        rate = got[0] / max(time.time() - t0, 1e-6) / 1e6
+                        print(f"      {k}/{n_chunks} chunks | {rate:.1f} MB/s | "
+                              f"ETA {(size - (len(done) * chunk + got[0])) / max(rate * 1e6, 1) / 60:.0f} min",
+                              flush=True)
+                return True
+            except Exception as e:
+                time.sleep(min(60, 5 * (attempt + 1)))
+                last = e
+        print(f"      chunk {i} failed: {last}")
+        return False
+
+    todo = [i for i in range(n_chunks) if i not in done]
+    print(f"      {size / 1e9:.1f} GB, {len(todo)}/{n_chunks} chunks to fetch, {n_conn} connections")
+    with ThreadPoolExecutor(n_conn) as ex:
+        ok = all(ex.map(fetch, todo))
+    if ok:
+        os.remove(state)
+    return ok
+
+
 def _download(url, dest):
-    """Resumable download (wget -c, else curl -C -, else urllib). Returns True on success."""
+    """Resumable download: parallel range requests, else wget -c / curl -C - / urllib. Returns True on success."""
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     part = dest + '.part'
     if os.path.exists(dest):
         return True
     print(f"   ⬇️  {url}\n      -> {dest}")
+    try:
+        if _parallel_download(url, part, DL_CONNECTIONS):
+            if zipfile.is_zipfile(part):
+                os.replace(part, dest)
+                return True
+            print("      ❌ downloaded file is not a valid zip — deleting it")
+            os.remove(part)
+            return False
+    except Exception as e:
+        print(f"      parallel download error: {e}")
+    if os.path.exists(part + '.chunks'):
+        print("      parallel download incomplete — the next attempt resumes it")
+        return False
     for _ in range(5):  # retries; each attempt resumes the partial file
         if shutil.which('wget'):
             rc = subprocess.run(['wget', '-c', '-q', '--show-progress', '--tries=20',
@@ -135,6 +253,9 @@ def _fetch(name, out_dir, keep=None, keep_zip=False):
     marker = os.path.join(out_dir, '.extracted_ok')
     if os.path.exists(marker):
         print(f"   ✅ {name} already downloaded/extracted ({out_dir}), skipping.")
+        return True
+    if _s3_sync(name, out_dir):
+        open(marker, 'w').write(time.strftime('%Y-%m-%d %H:%M:%S') + ' (s3)')
         return True
     zip_path = os.path.join(DL_DIR, os.path.basename(ZIPS[name]))
     if not _download(ZIPS[name], zip_path):
